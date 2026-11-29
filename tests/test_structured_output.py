@@ -235,11 +235,11 @@ class TestFootprintStructuredOutput:
 
     @pytest.mark.asyncio
     async def test_not_a_land_parcel_conforms(self, plugin):
-        """An Economic / Lease record: result null, a caveat that says so."""
+        """A Lease record: result null, a caveat that says so."""
         overlay = {
             "attributes": {
                 "Parcel_ID": "00318487000",
-                "GIS_Category": "Economic",
+                "GIS_Category": "Lease",
                 "Parcel_Address": "1607 E 27TH AVE",
             }
         }
@@ -256,6 +256,18 @@ class TestFootprintStructuredOutput:
         _validate(FP_SCHEMA, structured)
         assert structured["result"] is None
         assert structured["caveats"][0]["code"] == "not_a_land_parcel"
+
+    @pytest.mark.asyncio
+    async def test_economic_record_conforms(self, plugin):
+        """An Economic record is the lot: measured, and labelled."""
+        _, structured = await _fp_run(
+            plugin, [_fp_parcel(GIS_Category="Economic")], []
+        )
+        _validate(FP_SCHEMA, structured)
+        assert structured["result"]["gis_category"] == "Economic"
+        assert "economic_record" in {
+            c["code"] for c in structured["caveats"]
+        }
 
     @pytest.mark.asyncio
     async def test_no_independent_lot_conforms(self, plugin):

@@ -567,7 +567,8 @@ class TestFindParcelSubParcel:
 
 
 class TestFootprintOverlayRecords:
-    """A Lease or Economic record is not a lot, and is not "not found"."""
+    """A Lease record is not a lot, and is not "not found". An
+    Economic record IS the lot: no Parcel row lies under any of them."""
 
     @pytest.fixture
     def plugin(self, anchorage_config):
@@ -576,18 +577,82 @@ class TestFootprintOverlayRecords:
         p._resolve_layer_url = AsyncMock(return_value="https://x/0")
         return p
 
-    ECONOMIC = {
+    LEASE = {
         "attributes": {
             "Parcel_ID": "00318487000",
-            "GIS_Category": "Economic",
+            "GIS_Category": "Lease",
             "Parcel_Address": "1607 E 27TH AVE",
         }
     }
 
     @pytest.mark.asyncio
-    async def test_economic_record_is_named_as_such(self, plugin):
+    async def test_economic_record_is_measured_as_the_lot(self, plugin):
+        # Anchorage City Hall (002-113-98) is an Economic record with a
+        # Lot_Size and nothing under it; it used to be refused.
+        land = {
+            "attributes": {
+                "Parcel_ID": "00211398000",
+                "GIS_Category": "Economic",
+                "Parcel_Address": "632 W 6TH AVE",
+                "Lot_Size": 4305.56,
+                "Zoning_District": "B2A",
+                "Land_Use": "Office Bldg - high rise 5 lvls +",
+            },
+            "geometry": {
+                "rings": [[[0, 0], [0, 20], [20, 20], [20, 0], [0, 0]]]
+            },
+        }
+        building = {
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[0, 0], [10, 0], [10, 20], [0, 20], [0, 0]]],
+            },
+            "properties": {"OBJECTID": 1},
+        }
         plugin._request_json_with_retry = AsyncMock(
-            side_effect=[{"features": []}, {"features": [self.ECONOMIC]}]
+            return_value={"features": [land]}
+        )
+        plugin._paged_geojson_fetch = AsyncMock(return_value=[building])
+        text, s = await plugin._footprint_for_parcel(
+            {"parcel_id": "002-113-98"}
+        )
+        first = plugin._request_json_with_retry.await_args_list[0]
+        assert (
+            "GIS_Category IN ('Parcel','Economic')"
+            in first.kwargs["data"]["where"]
+        )
+        assert "is not a land parcel" not in text
+        assert s["result"]["coverage_pct"] == 0.5
+        assert s["result"]["gis_category"] == "Economic"
+        assert "economic_record" in [c["code"] for c in s["caveats"]]
+
+    @pytest.mark.asyncio
+    async def test_parcel_record_carries_no_category_note(self, plugin):
+        land = {
+            "attributes": {
+                "Parcel_ID": "01215208000",
+                "GIS_Category": "Parcel",
+                "Lot_Size": 4305.56,
+                "Zoning_District": "R1",
+            },
+            "geometry": {
+                "rings": [[[0, 0], [0, 20], [20, 20], [20, 0], [0, 0]]]
+            },
+        }
+        plugin._request_json_with_retry = AsyncMock(
+            return_value={"features": [land]}
+        )
+        plugin._paged_geojson_fetch = AsyncMock(return_value=[])
+        _, s = await plugin._footprint_for_parcel(
+            {"parcel_id": "012-152-08"}
+        )
+        assert "gis_category" not in s["result"]
+        assert "economic_record" not in [c["code"] for c in s["caveats"]]
+
+    @pytest.mark.asyncio
+    async def test_lease_record_is_named_as_such(self, plugin):
+        plugin._request_json_with_retry = AsyncMock(
+            side_effect=[{"features": []}, {"features": [self.LEASE]}]
         )
         text, s = await plugin._footprint_for_parcel(
             {"parcel_id": "003-184-87"}
@@ -598,7 +663,8 @@ class TestFootprintOverlayRecords:
         assert s["result"] is None
         (caveat,) = s["caveats"]
         assert caveat["code"] == "not_a_land_parcel"
-        assert caveat["candidates"][0]["category"] == "Economic"
+        assert caveat["candidates"][0]["category"] == "Lease"
+        assert "parcel underneath" not in caveat["message"]
         second = plugin._request_json_with_retry.await_args_list[1]
         assert "GIS_Category" not in second.kwargs["data"]["where"]
 

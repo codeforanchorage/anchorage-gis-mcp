@@ -88,10 +88,11 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         ),
         "stacked_records_note": (
             "MOA layers hold multipart parcels plus stacked "
-            "Lease and Economic records. On "
-            "PropertyInformation_Hosted add "
-            "GIS_Category='Parcel' to target_where to drop "
-            "the stacked records."
+            "Lease records. On PropertyInformation_Hosted add "
+            "GIS_Category IN ('Parcel','Economic') to "
+            "target_where to drop the stacked records "
+            "('Economic' rows are land with no 'Parcel' row, "
+            "so GIS_Category='Parcel' alone leaves them out)."
         ),
         "spanning_example": (
             "should be a parcels layer (e.g. MOA_Parcels_Hosted, "
@@ -196,13 +197,19 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         "WHERE clause on one form silently misses the other. Call "
         "`get_distinct_values(field='Zoning_District', like='B2')` before "
         "filtering.\n"
-        "- ~1,063 records have a NULL `Parcel_ID` (and null `Land_Use`, "
-        "`Legal_Description`, `Appraised_Total_Value`). They carry "
-        "geometry but nothing else and inflate every count by ~1%. Add "
-        "`Parcel_ID IS NOT NULL` when counting.\n"
-        "- Rows are POLYGONS, not parcels: multipart parcels plus stacked "
-        "`Lease` and `Economic` records. Add `GIS_Category='Parcel'` for "
-        "one row per parcel."
+        "- ~1,070 records have an EMPTY `Parcel_ID` (the empty string "
+        "'', not NULL) and a null `Land_Use`, `Legal_Description` and "
+        "`Appraised_Total_Value`. They carry geometry but nothing else "
+        "and inflate every count by ~1%. Add `Parcel_ID <> ''` when "
+        "counting; `Parcel_ID IS NOT NULL` removes none of them.\n"
+        "- Rows are POLYGONS, not parcels. A parcel in several pieces is "
+        "several rows, and `Lease` rows (~600) are stacked on the land "
+        "they occupy. Land is `GIS_Category` 'Parcel' (~98,400 rows) OR "
+        "'Economic' (~780 rows): an Economic row is land that has NO "
+        "'Parcel' row (Anchorage City Hall and about 300 single-family "
+        "homes are recorded this way), so `GIS_Category='Parcel'` alone "
+        "silently drops those properties. Use `GIS_Category IN "
+        "('Parcel','Economic')` to leave out the stacked leases."
     )
     def _query_result_banner(self, item_id: str) -> Optional[str]:
         if item_id == self.PROPERTY_INFO_ITEM_ID:
@@ -850,6 +857,14 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     # parcels in November 2026, up to 8 rows). Different Parcel_IDs under
     # one root number are condo units, which are listed, not measured.
     FOOTPRINT_PARCEL_ROW_LIMIT = 50
+    # Assessor categories that ARE the land. An 'Economic' row is not
+    # stacked on a 'Parcel' row: on 2026-11-28 none of the 778 had one
+    # under it (a point inside each was tested), 757 carry a Lot_Size,
+    # and 313 are single-family homes. Treating them as overlays made
+    # this tool refuse every one of them (Anchorage City Hall among
+    # them) and send the caller to a land parcel that does not exist.
+    # 'Lease' rows are the stacked ones: 524 of 601 sit on a Parcel row.
+    FOOTPRINT_LAND_CATEGORIES = ("Parcel", "Economic")
     # Fields fetched from the assessor parcel layer for the report.
     FOOTPRINT_PARCEL_FIELDS = (
         "Parcel_ID",
@@ -863,6 +878,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         "Grid_Map",
         "Condo_Unit_Number",
         "Parcel_ID_URL",
+        "GIS_Category",
     )
 
     @classmethod
@@ -986,12 +1002,10 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     ) -> List[Dict[str, Any]]:
         """Records carrying this number that are not land parcels.
 
-        The assessor layer stacks Lease and Economic records on top of
-        the parcels they sit on (about 1,400 of them). They have a
-        number and an address but no lot of their own, and the lookup
-        above leaves them out, so one of those numbers used to come
-        back as "no parcel found" -- for a record that
-        find_parcel then found.
+        The assessor layer stacks Lease records on top of the land
+        they occupy (about 600 of them). The lookup above leaves them
+        out, so one of those numbers used to come back as "no parcel
+        found" -- for a record that find_parcel then found.
         """
         try:
             data = await self._request_json_with_retry(
@@ -1035,18 +1049,21 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             )
         )
         where_hint = (
-            f"Parcel_Address = '{addresses[0]}' AND GIS_Category = 'Parcel'"
+            f"Parcel_Address = '{addresses[0]}' "
+            f"AND GIS_Category IN ('Parcel','Economic')"
             if addresses
-            else "GIS_Category = 'Parcel'"
+            else "GIS_Category IN ('Parcel','Economic')"
         )
         message = (
-            f"{parcel_id!r} is in the assessor layer as a {kind_txt}-category "
-            f"record, not a land parcel. Lease and Economic records are "
-            f"stacked on the parcels they occupy and have no lot of "
-            f"their own, so there is no lot coverage to compute for "
-            f"this number. Find the land parcel underneath"
+            f"{parcel_id!r} is in the assessor layer as a record of "
+            f"category {kind_txt}, not a land parcel. A Lease record is "
+            f"stacked on the land it occupies, so lot coverage is not "
+            f"computed for this number. Look for the land record at the "
+            f"same place"
             + (f" (address {addresses[0]})" if addresses else "")
-            + " and call footprint_for_parcel with its Parcel_ID."
+            + " and call footprint_for_parcel with its Parcel_ID. Some "
+            "leases sit on land that has no parcel record of its own; "
+            "for those there is no lot to measure."
         )
         lines = [
             f"## Lot coverage: `{parcel_id}` is not a land parcel",
@@ -1058,7 +1075,8 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             f"_To find it: `query_data(item_id="
             f"'{self.plugin_config.property_item_id}', "
             f"where=\"{where_hint}\")`, or `spatial_query_point` on the "
-            f"parcel layer at the address._",
+            f"parcel layer at the address. If neither returns a land "
+            f"record, none is mapped there._",
         ]
         return "\n".join(lines), {
             "query": {"parcel_id": parcel_id},
@@ -1116,9 +1134,10 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         quoted = ",".join(
             "'" + v.replace("'", "''") + "'" for v in variants
         )
+        land = ",".join(f"'{c}'" for c in self.FOOTPRINT_LAND_CATEGORIES)
         where = WhereValidator.validate(
             f"(GIS_ParcelNum11 IN ({quoted}) OR Parcel_ID IN ({quoted})) "
-            f"AND GIS_Category = 'Parcel'"
+            f"AND GIS_Category IN ({land})"
         )
         data = await self._request_json_with_retry(
             f"{parcel_url}/query",
@@ -1529,6 +1548,21 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                     ),
                 }
             )
+        category = attrs.get("GIS_Category")
+        if category and category != "Parcel":
+            caveats.append(
+                {
+                    "code": "economic_record",
+                    "message": (
+                        f"The assessor lists this property under "
+                        f"GIS_Category '{category}', not 'Parcel'. No "
+                        f"separate Parcel record is mapped on this land, "
+                        f"so this record is measured as the lot, with its "
+                        f"own Lot_Size and polygon. A query filtered to "
+                        f"GIS_Category='Parcel' will not return it."
+                    ),
+                }
+            )
         if parcel_parts > 1:
             caveats.append(
                 {
@@ -1589,6 +1623,8 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             "building_count": building_count,
             "buildings_intersecting": len(bldg_feats),
         }
+        if category and category != "Parcel":
+            payload["gis_category"] = category
         if parcel_parts > 1:
             payload["parcel_parts"] = parcel_parts
             payload["mapped_area_sqft"] = round(parcel_geom_sqft)
@@ -1731,6 +1767,13 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                     "headroom_if_note3_50pct": {"type": "number"},
                     "note3_conditional": {"type": "string"},
                     "cap_source": {"type": "string"},
+                    "gis_category": {
+                        "type": "string",
+                        "description": (
+                            "Only when the land record is not "
+                            "GIS_Category 'Parcel' (i.e. 'Economic')."
+                        ),
+                    },
                 },
             },
             "caveats": ArcGISHubPlugin._CAVEATS_SCHEMA,

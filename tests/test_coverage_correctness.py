@@ -64,10 +64,20 @@ class TestAssessorTraps:
             "Commercial",              # Residential undercounts
             "10880 Mausel",            # miscoded outlier
             "B2C",                     # unnormalised zoning
-            "Parcel_ID IS NOT NULL",   # the ~1,063 null rows
-            "GIS_Category",            # polygons vs parcels
+            "Parcel_ID <> ''",         # the ~1,070 empty-id rows
+            "GIS_Category IN ('Parcel','Economic')",  # land vs leases
         ]:
             assert probe in b, f"banner missing: {probe}"
+
+    def test_banner_does_not_send_callers_to_parcel_only(self):
+        # 'Economic' rows are land with no 'Parcel' row (778 of them,
+        # 2026-11-28). Advice to filter on GIS_Category='Parcel' drops
+        # them; an IS NOT NULL test removes none of the empty-id rows.
+        b = AnchorageGISPlugin.ASSESSOR_TRAP_BANNER
+        assert "Add `GIS_Category='Parcel'`" not in b
+        assert "Add `Parcel_ID IS NOT NULL`" not in b
+        note = AnchorageGISPlugin.TEXT["stacked_records_note"]
+        assert "GIS_Category IN ('Parcel','Economic')" in note
 
     def test_banner_is_gated_to_the_property_layer(self):
         assert AnchorageGISPlugin.PROPERTY_INFO_ITEM_ID == (
