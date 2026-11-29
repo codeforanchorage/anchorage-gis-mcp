@@ -36,10 +36,6 @@ Use `./scripts/deploy.sh -e prod`: it repackages the Lambda, selects the workspa
 
 **Note:** The deploy script copies `config.yaml` into `terraform/aws/` before running Terraform. For manual runs from `terraform/aws/`, use `-var="config_file=../../config.yaml"` if running from project root.
 
-### Alternative: Per-account backend
-
-Use [scripts/setup-backend.sh](../scripts/setup-backend.sh) to create a per-account S3 bucket and DynamoDB table, then generate `terraform/aws/backend.tf` with custom bucket name. Use this if you need a separate state bucket per AWS account.
-
 ## Other Clouds
 
 - **GCP:** [gcp/](gcp/) – Coming soon
