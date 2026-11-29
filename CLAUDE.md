@@ -83,7 +83,7 @@ Copy `config-example.yaml` to `config.yaml`. Enable exactly one plugin. Config d
 
 **The core is deployment-neutral** — it is shared by every OpenContext server, so nothing specific to Anchorage GIS belongs in it; per-deployment behaviour comes from `config.yaml`:
 
-- `server_mcp_paths` — the request paths the handler serves (default `["/mcp"]`). This deployment lists `/mcp-gcc` too; dropping it 404s the GCC Copilot connector, and `tests/test_deployment_config.py` pins it to `enable_gcc_route` in `prod.tfvars`.
+- `server_mcp_paths` — the request paths the handler serves (default `["/mcp"]`). This deployment lists `/mcp/` (API Gateway routes the trailing slash to the Lambda, and the handler 404s a path it does not list) and `/mcp-gcc` too; dropping `/mcp-gcc` 404s the GCC Copilot connector, and `tests/test_deployment_config.py` pins it to `enable_gcc_route` in `prod.tfvars`.
 - `server_allowed_origins` — the complete browser-origin allowlist (replaces the defaults in `core/validators.py`; first entry is the default CORS origin). Unset here, so the defaults apply.
 - `instructions` — wins over the plugin's own `MCPPlugin.get_instructions()`, which is the fallback when config sets none.
 

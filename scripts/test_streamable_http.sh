@@ -114,17 +114,16 @@ TOOL_COUNT=$(echo "$LIST_RESPONSE" | jq '.result.tools | length')
 echo -e "${GREEN}Found $TOOL_COUNT tools${NC}"
 echo ""
 
-# Step 3: Call a tool (ckan__search_datasets)
-echo -e "${BLUE}Step 3: Call tool (ckan__search_datasets)${NC}"
+# Step 3: Call a tool (anchorage_gis__find_gis_content)
+echo -e "${BLUE}Step 3: Call tool (anchorage_gis__find_gis_content)${NC}"
 CALL_REQUEST='{
   "jsonrpc": "2.0",
   "id": 3,
   "method": "tools/call",
   "params": {
-    "name": "ckan__search_datasets",
+    "name": "anchorage_gis__find_gis_content",
     "arguments": {
-      "query": "traffic",
-      "limit": 5
+      "query": "parks"
     }
   }
 }'

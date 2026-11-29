@@ -16,15 +16,14 @@ repos:
       - id: check-merge-conflict
       - id: detect-private-key
 
-  # Python: Ruff lint (with auto-fix) and format (matches CI: plugins/ tests/)
+  # Python: Ruff lint only. No ruff-format hook: the source is
+  # hand-wrapped and not format-clean, so formatting rewrites thousands
+  # of lines. No auto-fix either; fix findings by hand.
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.15.1
     hooks:
       - id: ruff-check
-        args: [--fix, --unsafe-fixes]
-        files: ^(core|plugins|server|tests)/
-      - id: ruff-format
-        files: ^(core|plugins|server|tests)/
+        files: ^(plugins|tests|scripts)/
 
   # YAML linting (uses .yamllint.yaml in repo root)
   - repo: https://github.com/adrienverge/yamllint

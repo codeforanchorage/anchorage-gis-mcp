@@ -62,7 +62,7 @@ async def init_server():
     # Hand the handler the config this script already parsed, rather
     # than letting it re-resolve one. The two disagree on what
     # OPENCONTEXT_CONFIG means: here it is a PATH to a yaml file (e.g.
-    # config-anchorage-gis.yaml), while http_handler._load_config reads
+    # a scratch copy of config.yaml), while http_handler._load_config reads
     # it as an inline JSON blob, which is what Terraform used to inject.
     # Without this, pointing the env var at a yaml file crashed startup
     # with a JSONDecodeError. Seeding _config keeps the local convention

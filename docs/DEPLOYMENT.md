@@ -1,100 +1,78 @@
 # Deployment Guide
 
-Deploy OpenContext to AWS Lambda. See [Getting Started](GETTING_STARTED.md) for the quick path.
+How the Anchorage GIS MCP server is deployed to AWS Lambda. Day-to-day
+operations (kill switch, throttles, alarms) are in [RUNBOOK.md](RUNBOOK.md).
 
 ## Prerequisites
 
 - AWS account, AWS CLI configured
 - Terraform >= 1.0
-- Python 3.11+
+- Python 3.14 and `uv`
 
-## AWS Permissions
+## Deploy
 
-- Lambda (create, update functions)
-- IAM (roles, policies)
-- CloudWatch Logs
-- API Gateway / Lambda Function URLs
-
-## Deployment
+There is one stack, prod, in Terraform workspace `anchorage-gis-prod`.
 
 ```bash
-# Configure AWS
-aws configure
-
-# Create config from template (if needed)
-cp config-example.yaml config.yaml
-# Edit config.yaml - enable exactly ONE plugin
-
-# Deploy (validates config, packages, deploys)
-./scripts/deploy.sh
-```
-
-### Manual Terraform
-
-First-time: bootstrap the S3 backend (run once). See [terraform/bootstrap/README.md](../terraform/bootstrap/README.md):
-
-```bash
-cd terraform/bootstrap
-terraform init && terraform apply
-```
-
-Then deploy:
-
-Use `./scripts/deploy.sh -e prod`: it repackages the Lambda, selects the workspace and passes `prod.tfvars`. A bare `terraform plan` without `-var-file=prod.tfvars` now stops on the missing `lambda_name` / `stage_name` instead of planning against other names.
-
-```bash
+# Commit first: the script refuses a working tree with uncommitted changes.
 ./scripts/deploy.sh -e prod
+python scripts/smoke_prod.py
 ```
 
-The deploy script copies `config.yaml` into `terraform/aws/` before running Terraform. For manual runs, ensure `config.yaml` exists in the project root or pass the correct path.
+`deploy.sh` validates `config.yaml`, packages the Lambda from `uv.lock`,
+selects the workspace, passes `prod.tfvars` and runs Terraform. It asks
+for confirmation before applying.
+
+A bare `terraform plan` without `-var-file=prod.tfvars` stops on the
+missing `lambda_name` / `stage_name` instead of planning against other
+names. `terraform/aws/config.yaml` is a build artifact that `deploy.sh`
+copies from the repo root, so a plan run without the script reads a stale
+copy.
+
+First-time setup of the S3 state backend is in
+[terraform/bootstrap/README.md](../terraform/bootstrap/README.md).
 
 ## Endpoints
 
-| Endpoint | Use Case | Auth |
-|----------|----------|------|
-| **API Gateway** | Production | Rate limiting, daily quota |
-| **Lambda Function URL** | Testing | None |
-
-### Get URLs
+| Endpoint | Auth | Use |
+|----------|------|-----|
+| `https://anchorage-gis.codeforanchorage.org/mcp` | none; stage throttle + fleet WAF | Public |
+| `/mcp-gcc` on the same host | API key | M365 GCC Copilot connector |
 
 ```bash
 cd terraform/aws
-terraform output -raw api_gateway_url   # Production (includes /mcp)
-terraform output -raw lambda_url      # Testing
+terraform output -raw api_gateway_url
 ```
 
-### API Gateway
-
-- **Rate limit:** 100 burst, 50 sustained req/s (configurable via Terraform variables)
-- **Daily quota:** 1000 requests/day (configurable via `api_quota_limit`)
-- **Stage name:** Default is `staging`; URL format: `https://...execute-api.region.amazonaws.com/staging/mcp`
-- **429** when exceeded
-- Use for production; Lambda URL has no auth
+No Lambda Function URL is created. Requests over the stage throttle get
+a 429; API Gateway ends any request at 29 seconds.
 
 ## Configuration
 
-Config is passed via `OPENCONTEXT_CONFIG` env var. Create `config.yaml` from `config-example.yaml`, edit it, and run `./scripts/deploy.sh` to update.
+`config.yaml` ships inside the Lambda zip and is read at runtime. The
+`OPENCONTEXT_CONFIG` environment variable is left empty, because Lambda
+caps environment variables at 4 KB.
 
-### Lambda Settings (in config.yaml)
+Two sizing values are read from `config.yaml` in preference to
+`prod.tfvars`:
 
 ```yaml
 aws:
-  region: "us-east-1"
-  lambda_name: "my-mcp-server"   # Optional; defaults from server_name
-  lambda_memory: 512             # 128–10240 MB
-  lambda_timeout: 120            # 1–900 seconds
+  lambda_memory: 1024
+  lambda_timeout: 28   # must stay under the gateway's 29 seconds
 ```
+
+`lambda_name` works the other way round: `prod.tfvars` wins. Throttle,
+concurrency and alarm settings are in `prod.tfvars`.
 
 ## Monitoring
 
-- **CloudWatch Logs:** `/aws/lambda/<function-name>`, 14-day retention
-- **Tail logs:** `aws logs tail /aws/lambda/my-mcp-server --follow`
+- **CloudWatch Logs:** `/aws/lambda/anchorage-gis-mcp-prod`
+- **Tail logs:** `aws logs tail /aws/lambda/anchorage-gis-mcp-prod --follow`
+  (in Git Bash on Windows, prefix with `MSYS_NO_PATHCONV=1`)
 
-## Updating & Cleanup
+## Destroy
 
-**Update:** Change code/config, run `./scripts/deploy.sh` again.
-
-**Destroy:**
 This removes the live service. Check the workspace first, and pass
 the var-file so the plan names the resources that actually exist:
 
@@ -104,23 +82,11 @@ terraform workspace show        # must print anchorage-gis-prod
 terraform destroy -var-file=prod.tfvars
 ```
 
-## Cost (us-east-1)
-
-- Lambda: ~$0.20/1M requests, ~$0.0000166667/GB-second
-- Function URL: Free
-- Example: 100K req/month, 512 MB, 1s avg ≈ **$1/month**
-
 ## Troubleshooting
 
 | Issue | Solution |
 |-------|----------|
 | Multiple plugins | Enable only ONE in `config.yaml` |
-| Lambda timeout | Increase `lambda_timeout` |
+| 504 from the gateway | A call ran past 29 seconds; narrow the query |
 | 500 error | Check CloudWatch logs, validate config |
-| High cost | Reduce `lambda_memory`, review usage |
-
-## Security
-
-- Use API Gateway for production (rate limiting, quota)
-- Lambda URL is public—testing only
-- Store secrets in env vars, not code
+| Deploy refuses to run | Commit or stash the working tree |

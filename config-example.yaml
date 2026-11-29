@@ -59,24 +59,17 @@ organization: "Your Organization Name" # e.g., "City of Boston"
 # For additional MCP servers, fork this repository again
 #
 plugins:
-  # Built-in: CKAN (for CKAN-based open data portals)
-  # Examples: data.boston.gov, data.gov, data.gov.uk
-  ckan:
-    enabled: false # Set to true to use
-    base_url: "https://data.example.gov/" # CKAN API base URL
-    portal_url: "https://data.example.gov/" # Public portal URL
-    city_name: "Your City" # City/organization name
-    timeout: 120 # HTTP timeout in seconds
-    # api_key: "${CKAN_API_KEY}"  # Optional: CKAN API key for authenticated requests
-
-  # Built-in: ArcGIS Hub (for ArcGIS Hub open data portals)
-  # Examples: hub.arcgis.com, data-boston.hub.arcgis.com
-  arcgis:
-    enabled: false # Set to true to use
-    portal_url: "https://hub.arcgis.com"
+  # The plugin this fork ships: plugins/anchorage_gis, a subclass of
+  # opencontext-arcgis-hub for one ArcGIS Online organization. The live
+  # values are in config.yaml.
+  anchorage_gis:
+    enabled: true
+    portal_base_url: "https://yourorg.maps.arcgis.com/sharing/rest"
+    gallery_group_id: "your-gallery-group-id"
+    org_id: "YourArcGISOrgId"
     city_name: "Your City"
-    timeout: 120
-    # token: "${ARCGIS_TOKEN}"  # Optional: Bearer token for private items
+    gallery_url: "https://yourorg.maps.arcgis.com/apps/instant/filtergallery/index.html?appid=your-app-id"
+    timeout: 20 # Per-request HTTP timeout; keep below lambda_timeout
 
   # yamllint disable rule:comments-indentation
   # Custom: Add your own plugins here
@@ -92,7 +85,8 @@ aws:
   region: "us-east-1" # AWS region for Lambda
   lambda_name: "your-opendata-mcp" # Lambda function name (will be auto-generated if not set)
   lambda_memory: 512 # Lambda memory in MB (128-10240)
-  lambda_timeout: 120 # Lambda timeout in seconds (max 900)
+  # Keep under API Gateway's fixed 29-second integration timeout.
+  lambda_timeout: 28
 
 # Logging configuration
 logging:

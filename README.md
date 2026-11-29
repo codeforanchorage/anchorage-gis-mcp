@@ -139,9 +139,10 @@ settings and the instructions sent to the model), and `terraform/aws/`
 Production is one AWS Lambda behind API Gateway. `scripts/deploy.sh -e prod`
 packages and deploys it; `scripts/smoke_prod.py` checks the live server
 afterwards. See [docs/RUNBOOK.md](docs/RUNBOOK.md) for operations and
-[CLAUDE.md](CLAUDE.md) for the development notes. The other files in
-`docs/` come from upstream OpenContext and describe its generic plugins,
-which this fork does not include.
+[CLAUDE.md](CLAUDE.md) for the development notes;
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) and
+[docs/TESTING.md](docs/TESTING.md) cover the rest.
 
 ---
 

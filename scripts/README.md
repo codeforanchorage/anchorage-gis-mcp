@@ -10,37 +10,37 @@ Deployment script that validates configuration and deploys the MCP server to AWS
 
 **Usage:**
 ```bash
-./scripts/deploy.sh --environment <staging|prod> [--tfworkspace <name>]
+./scripts/deploy.sh --environment <staging|prod> [--tfworkspace <name>] [--allow-dirty]
 ```
 
 **Options:**
 
 | Flag | Short | Required | Description |
 |------|-------|----------|-------------|
-| `--environment` | `-e` | Yes | `staging` or `prod` |
-| `--tfworkspace` | `-w` | No | Terraform workspace name (default: `boston-staging` or `boston-prod`) |
+| `--environment` | `-e` | Yes | `staging` or `prod`. Only `prod` has a tfvars file in this repo |
+| `--tfworkspace` | `-w` | No | Terraform workspace name (default: `anchorage-gis-staging` or `anchorage-gis-prod`) |
+| `--allow-dirty` | | No | Package a working tree with uncommitted changes (emergencies only) |
 | `--help` | `-h` | No | Show help |
 
 **Examples:**
 ```bash
-./scripts/deploy.sh --environment staging
 ./scripts/deploy.sh -e prod
-./scripts/deploy.sh --environment staging --tfworkspace my-workspace
-./scripts/deploy.sh -e prod -w boston-prod-v2
+./scripts/deploy.sh -e prod -w anchorage-gis-prod
 ```
 
 **What it does:**
+- Refuses a working tree with uncommitted changes
 - Validates that exactly ONE plugin is enabled
-- Packages the code for Lambda deployment
+- Packages the code for Lambda deployment, installing from `uv.lock`
 - Selects (or creates) the specified Terraform workspace
 - Deploys to AWS using Terraform
-- Outputs the API Gateway URL and Lambda Function URL
+- Outputs the API Gateway URL
 
 **Requirements:**
 - Python 3.11+
 - AWS CLI configured
 - Terraform installed
-- Valid `config.yaml` in project root (create from `config-example.yaml`)
+- `config.yaml` in project root
 
 ### `local_server.py`
 
@@ -63,8 +63,8 @@ python3 scripts/local_server.py
 
 **Requirements:**
 - Python 3.11+
-- `aiohttp` package (`pip install aiohttp`)
-- Valid `config.yaml` in project root (create from `config-example.yaml`)
+- The dev dependencies (`uv sync --extra dev`), which include `aiohttp`
+- `config.yaml` in project root
 
 **Testing:**
 ```bash
@@ -91,7 +91,7 @@ Test script for Streamable HTTP transport. Tests the full MCP lifecycle.
 **What it tests:**
 1. Initialize connection and extract session ID
 2. List available tools
-3. Call a tool (`ckan__search_datasets`)
+3. Call a tool (`anchorage_gis__find_gis_content`)
 
 **Requirements:**
 - `jq` installed (`brew install jq` on macOS)
@@ -102,8 +102,20 @@ Test script for Streamable HTTP transport. Tests the full MCP lifecycle.
 # Test local server
 ./scripts/test_streamable_http.sh
 
-# Test deployed Lambda
-./scripts/test_streamable_http.sh https://your-lambda-url.lambda-url.us-east-1.on.aws/mcp
+# Test the deployed server
+./scripts/test_streamable_http.sh https://anchorage-gis.codeforanchorage.org/mcp
+```
+
+### `smoke_prod.py`, `smoke_footprint.py`, `smoke_aggregate.py`
+
+`smoke_prod.py` runs 32 checks against the live server in both protocol
+eras; run it after every deploy. `smoke_footprint.py` and
+`smoke_aggregate.py` run the plugin locally against the live ArcGIS
+layers.
+
+```bash
+python scripts/smoke_prod.py
+python scripts/smoke_footprint.py
 ```
 
 ## Notes

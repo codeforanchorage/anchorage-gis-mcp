@@ -1,8 +1,10 @@
-# OpenContext Architecture
+# Architecture
 
 ## Overview
 
-OpenContext is a plugin-based framework. Each deployment runs **one** server with **one** plugin. This keeps deployments simple, independently scalable, and easy to maintain.
+This repo is a fork of OpenContext, a plugin-based MCP framework. Each
+deployment runs **one** server with **one** plugin. Here that plugin is
+`anchorage_gis`.
 
 ## One Fork = One Server
 
@@ -14,32 +16,39 @@ OpenContext is a plugin-based framework. Each deployment runs **one** server wit
 
 ## Components
 
+Two parts are installed packages, pinned to a tag in `requirements.txt`
+and `pyproject.toml`, and are not directories in this repo:
+
 ```
-core/
-├── interfaces.py       # MCPPlugin, DataPlugin, ToolDefinition
-├── plugin_manager.py   # Discovery, loading, routing
-├── mcp_server.py       # MCP JSON-RPC handler
-├── validators.py       # Config validation
-└── logging_utils.py   # Structured logging
+opencontext-core            (package: github.com/codeforanchorage/opencontext-core)
+├── core/
+│   ├── interfaces.py       # MCPPlugin, DataPlugin, ToolDefinition
+│   ├── plugin_manager.py   # Discovery, loading, routing
+│   ├── mcp_server.py       # MCP JSON-RPC handler
+│   └── validators.py       # Config validation
+└── server/
+    ├── adapters/aws_lambda.py   # Lambda handler entry point
+    └── http_handler.py          # HTTP request handling
 
-server/
-├── adapters/
-│   └── aws_lambda.py   # Lambda handler entry point
-└── http_handler.py     # HTTP request handling
+opencontext-arcgis-hub      (package: github.com/codeforanchorage/opencontext-arcgis-hub)
+└── arcgis_hub/             # ArcGISHubPlugin: the 14 shared tools, tenant
+                            #   allowlist, WHERE validator, polygon analytics
+```
 
-plugins/                # Built-in (CKAN)
-├── ckan/
-│   ├── plugin.py
-│   ├── config_schema.py
-│   └── sql_validator.py
+In this repo:
+
+```
+plugins/
+└── anchorage_gis/      # THE plugin this fork deploys: a subclass of
+    ├── plugin.py       #   ArcGISHubPlugin with the Anchorage specifics
+    └── config_schema.py
 
 custom_plugins/         # User plugins (auto-discovered)
 ├── template/
 │   └── plugin_template.py
 
-examples/               # Example configs and plugins
-├── boston-opendata/
-└── custom-plugin/
+terraform/aws/          # Lambda, API Gateway, custom domain, WAF, alarms
+scripts/                # deploy.sh, local_server.py, smoke_*.py
 
 client/                 # Go stdio-to-HTTP client (optional)
 tests/                  # Unit tests
@@ -48,87 +57,45 @@ tests/                  # Unit tests
 ### Request Flow
 
 ```
-Claude Desktop / App
-    → stdio bridge (npx) or Go client
+Claude (claude.ai connector over HTTP, or Desktop / Code over stdio)
+    → HTTP POST /mcp directly, or via stdio_bridge.py / the Go client
 Lambda / Local Server
     → server.adapters.aws_lambda or scripts/local_server.py
     → MCP Server (core/mcp_server.py)
     → Plugin Manager
-    → Plugin (e.g., CKAN)
-    → External API
+    → Plugin (anchorage_gis)
+    → ArcGIS Online portal / ArcGIS Server REST APIs
 ```
 
 ## Plugins
 
 Each deployment enables **exactly one** plugin.
 
-### Built-in: CKAN
+### This deployment: Anchorage GIS
 
-For CKAN-based open data portals (e.g., data.boston.gov, data.gov, data.gov.uk).
+`plugins/anchorage_gis/` targets one ArcGIS Online organization (the
+Municipality of Anchorage, `muniorg`) and exposes 16 read-only tools.
+Fourteen come from the shared package: catalog discovery
+(`find_gis_content`, `browse_gallery`, `search_spatial_layers`,
+`search_layers_by_field`), schema (`get_item_details`,
+`get_layer_schema`, `get_distinct_values`), queries (`query_data`,
+`spatial_query_point`, `spatial_query_polygon`) and aggregation
+(`aggregate_by_polygon`, `coverage_by_polygon`, `filter_by_polygon`,
+`find_features_spanning_classifications`). Two are Anchorage-only:
+`find_parcel` and `footprint_for_parcel`. Item ownership must match the
+configured `org_id`, and service URLs must belong to the organization's
+own tenant or an allowlisted host. See [SECURITY.md](SECURITY.md) for
+the model and `CLAUDE.md` for the development notes.
 
-**Configuration:**
-
-```yaml
-plugins:
-  ckan:
-    enabled: true
-    base_url: "https://data.yourcity.gov"
-    portal_url: "https://data.yourcity.gov"
-    city_name: "Your City"
-    timeout: 120
-    api_key: "${CKAN_API_KEY}"  # Optional
-```
-
-**Tools:**
-
-| Tool | Description |
-|------|-------------|
-| `ckan__search_datasets(query, limit)` | Search for datasets |
-| `ckan__get_dataset(dataset_id)` | Get dataset metadata |
-| `ckan__query_data(resource_id, filters, limit)` | Query data from a resource |
-| `ckan__get_schema(resource_id)` | Get schema for a resource |
-| `ckan__execute_sql(sql)` | Execute PostgreSQL SELECT queries (advanced) |
-
-**SQL execution:** The `execute_sql` tool allows complex PostgreSQL queries (CTEs, window functions, joins). Only SELECT is allowed. INSERT, UPDATE, DELETE, DROP, and other destructive operations are blocked. Resource IDs must be valid UUIDs in double quotes: `FROM "uuid-here"`. See [CKAN API docs](https://docs.ckan.org/en/latest/api/) for details.
+The generic `ckan`, `arcgis` and `socrata` plugins of upstream OpenContext
+are not in this repo; they remain in
+[CityOfBoston/OpenContext](https://github.com/CityOfBoston/OpenContext).
 
 ### Custom Plugins
 
-Add your own plugins in `custom_plugins/`. They are auto-discovered.
-
-**Quick start:**
-
-```bash
-mkdir -p custom_plugins/my_plugin
-cp custom_plugins/template/plugin_template.py custom_plugins/my_plugin/plugin.py
-```
-
-Edit the plugin, add config to `config.yaml` (create from `config-example.yaml` if needed), then `./scripts/deploy.sh`.
-
-**Structure:**
-- Inherit from `MCPPlugin` (or `DataPlugin` for data sources)
-- Set: `plugin_name`, `plugin_type`, `plugin_version`
-- Place in: `custom_plugins/your_plugin_name/plugin.py`
-- Tool names: no prefix—Plugin Manager adds it (e.g., `my_plugin__search`)
-
-**Required methods:**
-
-```python
-def __init__(self, config: Dict[str, Any]) -> None
-async def initialize() -> bool
-async def shutdown() -> None
-def get_tools() -> List[ToolDefinition]
-async def execute_tool(tool_name, arguments) -> ToolResult
-async def health_check() -> bool
-```
-
-**DataPlugin:** For data sources, inherit from `DataPlugin` and implement `search_datasets`, `get_dataset`, and `query_data`.
-
-**Best practices:** Return `ToolResult(success=False, error_message=...)` on failure. Use `logging.getLogger(__name__)`. Validate config in `initialize()`.
-
-**Reference:**
-- [Plugin template](../custom_plugins/template/plugin_template.py)
-- [CKAN plugin](https://github.com/CityOfBoston/OpenContext/tree/main/plugins/ckan/) – Full implementation
-- [Examples](../examples/custom-plugin/) – Custom plugin example
+Plugins placed in `custom_plugins/` are auto-discovered. See
+[CUSTOM_PLUGINS.md](CUSTOM_PLUGINS.md). A deployment runs one plugin, so
+enabling another means disabling `anchorage_gis`.
 
 ## Plugin Interface
 
@@ -149,16 +116,26 @@ class MCPPlugin(ABC):
 
 | Endpoint | Auth | Use |
 |----------|------|-----|
-| API Gateway | Rate limit, quota | Production |
-| Lambda Function URL | None | Testing |
+| API Gateway `/mcp` (custom domain `anchorage-gis.codeforanchorage.org`) | none; stage throttle + fleet WAF | Production |
+| API Gateway `/mcp-gcc` | API key | M365 GCC Copilot connector |
+| Local `scripts/local_server.py` | none | Development; same handler as Lambda |
+
+No Lambda Function URL is created.
 
 ## Configuration
 
-Single `config.yaml`; passed to Lambda via `OPENCONTEXT_CONFIG`. Validated at deploy and runtime.
+Single `config.yaml`, packaged inside the Lambda zip and read from
+`$LAMBDA_TASK_ROOT` (not the `OPENCONTEXT_CONFIG` env var, which is kept
+empty because of Lambda's 4 KB env-var cap). Validated at deploy and
+runtime. See [DEPLOYMENT.md](DEPLOYMENT.md).
 
-## Security & Scalability
+## Limits
 
-- **API Gateway:** Rate limiting (100 burst, 50 sustained/s), configurable daily quota
-- **Lambda URL:** Public—testing only
-- **Stateless:** No shared state; Lambda auto-scales
+The live values are in `terraform/aws/prod.tfvars` and `config.yaml`;
+[RUNBOOK.md](RUNBOOK.md) says how to change them.
+
+- **API Gateway:** stage throttle and a 29-second integration timeout
+- **Lambda:** reserved concurrency; 28-second timeout
+- **WAF:** fleet web ACL with a per-IP rate limit for this host
+- **Stateless:** no shared state between requests
 - **Logging:** CloudWatch, structured JSON, request IDs

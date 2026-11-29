@@ -14,7 +14,7 @@ from core.validators import get_http_settings, load_and_validate_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROD_TFVARS = REPO_ROOT / "terraform" / "aws" / "prod.tfvars"
-CONFIG_FILES = ("config.yaml", "config-anchorage-gis.yaml")
+CONFIG_FILES = ("config.yaml",)
 GCC_PATH = "/mcp-gcc"
 
 
@@ -43,6 +43,12 @@ class TestMcpRoutes:
     def test_public_route_is_served(self, config_name):
         config = load_and_validate_config(str(REPO_ROOT / config_name))
         assert "/mcp" in get_http_settings(config)["mcp_paths"]
+
+    def test_trailing_slash_is_served(self, config_name):
+        """API Gateway routes /mcp/ to the Lambda too; unlisted, the
+        handler answers a hand-pasted URL with a 404."""
+        config = load_and_validate_config(str(REPO_ROOT / config_name))
+        assert "/mcp/" in get_http_settings(config)["mcp_paths"]
 
     def test_gcc_route_matches_terraform(self, config_name):
         """enable_gcc_route = true creates /mcp-gcc at the gateway; if

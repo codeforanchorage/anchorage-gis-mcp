@@ -6,9 +6,10 @@ This guide covers three ways to test your OpenContext server locally.
 
 Before testing:
 
-1. Create `config.yaml` from `config-example.yaml` and enable exactly one plugin
-2. Install dependencies: `pip install aiohttp`
-3. Start the server: `python3 scripts/local_server.py`
+1. Use the repo's `config.yaml` (it enables `anchorage_gis`)
+2. Install dependencies: `uv sync --extra dev`
+3. Start the server: `python scripts/local_server.py` (on Windows, set
+   `PYTHONIOENCODING=utf-8` first)
 
 The server runs at `http://localhost:8000/mcp`. Keep it running while you test.
 
@@ -39,7 +40,7 @@ curl -X POST http://localhost:8000/mcp \
 ```bash
 curl -X POST http://localhost:8000/mcp \
   -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ckan__search_datasets","arguments":{"query":"housing","limit":3}}}'
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anchorage_gis__find_gis_content","arguments":{"query":"parks"}}}'
 ```
 
 For a full test (initialize, list tools, call tool), run:
@@ -52,7 +53,7 @@ For a full test (initialize, list tools, call tool), run:
 
 ## Method 2: Claude (Connectors)
 
-1. Connect via Claude Connectors (see [Getting Started](GETTING_STARTED.md))
+1. Open Claude's connector settings (see the [README](../README.md))
 2. Add a custom connector with URL: `http://localhost:8000/mcp`
 3. Enable the connector in your conversation (click "+" → Connectors → toggle on)
 4. Ask Claude to search your data or list available tools
@@ -110,23 +111,30 @@ asyncio.run(t())
 ## Unit Tests
 
 ```bash
-pip install pytest pytest-asyncio sqlparse
+uv sync --extra dev
 pytest
-pytest tests/test_plugin_manager.py -v
+pytest tests/test_anchorage_gis_plugin.py -v
 pytest --cov=plugins
+ruff check .
 ```
+
+`ruff check` is the lint bar. Do not run `ruff format`: the source is
+hand-wrapped and not format-clean.
 
 ---
 
 ## Testing Against Production
 
-To test a deployed server, use the Lambda URL or API Gateway URL:
+Run the smoke script, which makes 32 checks in both protocol eras:
 
 ```bash
-LAMBDA_URL="https://your-lambda-url.lambda-url.us-east-1.on.aws"
-curl -X POST $LAMBDA_URL/mcp \
+python scripts/smoke_prod.py
+```
+
+Or send one request by hand:
+
+```bash
+curl -X POST https://anchorage-gis.codeforanchorage.org/mcp \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"ping"}'
 ```
-
-See [Deployment](DEPLOYMENT.md) for how to get the URL.

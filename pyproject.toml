@@ -1,7 +1,7 @@
 [project]
 name = "opencontext"
 version = "1.1.0"
-description = "Extensible MCP framework template for civic data platforms"
+description = "Anchorage GIS MCP server: read-only access to Municipality of Anchorage GIS layers, built on OpenContext"
 authors = [
     {name = "Srihari Raman", email = "srihari.raman@boston.gov"}
 ]
@@ -36,9 +36,10 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/thealphacubicle/OpenContext"
-Documentation = "https://github.com/thealphacubicle/OpenContext/blob/main/README.md"
-Repository = "https://github.com/thealphacubicle/OpenContext"
+Homepage = "https://github.com/codeforanchorage/anchorage-gis-mcp"
+Documentation = "https://github.com/codeforanchorage/anchorage-gis-mcp/blob/main/README.md"
+Repository = "https://github.com/codeforanchorage/anchorage-gis-mcp"
+Upstream = "https://github.com/CityOfBoston/OpenContext"
 
 [build-system]
 requires = ["setuptools>=61.0", "wheel"]
@@ -46,6 +47,13 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["plugins*", "custom_plugins*"]
+
+# The rule set is pinned here because ruff's defaults change between
+# releases (0.17 turned on UP, BLE, RUF, SIM and others: 138 findings on
+# code that 0.15 passed). `ruff check` is the bar; do not run
+# `ruff format` -- the source is hand-wrapped and not format-clean.
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
