@@ -1,6 +1,6 @@
 ---
 server_name: "Anchorage GIS MCP"
-server_version: "1.4.0"
+server_version: "1.4.1"
 
 # Largest request body accepted, in bytes (HTTP 413 above it). This is the
 # ONLY body limit below API Gateway's 10 MB: the fleet WAF exempts this

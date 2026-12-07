@@ -127,11 +127,14 @@ def parse_address(raw: Any) -> ParsedAddress:
     segments = [s.strip() for s in text.split(",") if s.strip()]
     tokens = re.sub(r"[.]", "", segments[0]).split()
     # "... Ave, Ste 150, Anchorage": a later segment may be the unit.
+    # "Apt #5" and "Ste. 150" are units too: the id is the first word
+    # after the unit word that is not the "#" itself.
     for seg in segments[1:]:
-        words = seg.replace("#", " # ").split()
+        words = seg.replace(".", "").replace("#", " # ").split()
         if words and (words[0] in UNIT_WORDS or words[0] == "#"):
-            if len(words) > 1:
-                parsed.unit = words[1].lstrip("#")
+            ids = [w for w in words[1:] if w != "#"]
+            if ids:
+                parsed.unit = ids[0]
 
     if not tokens or not re.fullmatch(r"\d{1,6}", tokens[0]):
         parsed.problem = "no_house_number"
@@ -246,6 +249,20 @@ def _fits(reading: Reading, key: Tuple[str, str, str, str]) -> bool:
     return True
 
 
+def _contradicts(reading: Reading, key: Tuple[str, str, str, str]) -> bool:
+    """Does the street's stored direction or type differ from one the
+    reading states? A part either side leaves blank contradicts nothing."""
+    direction, _, street_type, _ = key
+    return bool(
+        (reading.direction and direction and direction != reading.direction)
+        or (
+            reading.street_type
+            and street_type
+            and street_type != reading.street_type
+        )
+    )
+
+
 @dataclass
 class Match:
     status: str  # matched | ambiguous | not_found
@@ -268,8 +285,32 @@ def match_rows(
 
     chosen: List[Tuple[str, str, str, str]] = []
     if is_loose:
-        wanted = {loose(n) for n in parsed.names}
-        chosen = [k for k in streets if loose(k[1]) in wanted]
+        # Spelling may differ; a direction or street type may not. 632
+        # E 6TH AVE is not 632 W 6TH AVE (another council), and BIRCH ST
+        # is not BIRCH RD, so a street whose stored direction or type
+        # contradicts what was written is offered, never matched.
+        refused: List[Tuple[str, str, str, str]] = []
+        for k in streets:
+            same_name = [
+                r for r in parsed.readings if loose(r.name) == loose(k[1])
+            ]
+            if not same_name:
+                continue
+            if any(not _contradicts(r, k) for r in same_name):
+                chosen.append(k)
+            else:
+                refused.append(k)
+        if not chosen and refused:
+            return Match(
+                "not_found",
+                candidates=sorted(street_label(k, number) for k in refused),
+                notes=[
+                    "A street of that name has this number, but with a "
+                    "different direction or street type from the one "
+                    "given; it is in candidates. Repeat with the "
+                    "candidate if it is the address meant."
+                ],
+            )
     else:
         # The first reading any street satisfies wins: readings run from
         # the most specific (direction + name + type) to the bare words.

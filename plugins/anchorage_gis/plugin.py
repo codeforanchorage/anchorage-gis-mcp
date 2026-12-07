@@ -57,7 +57,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.4.0"
+    plugin_version = "1.4.1"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -1717,9 +1717,12 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     # districts and parcel number, so one call answers all of it.
 
     ADDRESS_MAX = 50
-    # Addresses per upstream request (each adds ~80 characters to the
-    # WHERE clause, which WhereValidator caps at 2,000).
+    # Clauses per upstream request, at most. WhereValidator caps a
+    # WHERE clause at 2,000 characters and a clause runs from ~60 to
+    # ~300 (the nearest-number one), so _address_fetch also packs them
+    # by length.
     ADDRESS_CHUNK = 10
+    ADDRESS_WHERE_MAX = WhereValidator.MAX_LENGTH - 100
     ADDRESS_ROW_LIMIT = 2000
     # How far either side of a house number to look for the nearest
     # address points when the number itself is not one.
@@ -1780,12 +1783,27 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         self, layer_url: str, clauses: List[str]
     ) -> List[Dict[str, Any]]:
         """Rows for OR-ed clauses, a chunk at a time; a chunk cut at the
-        row limit (apartment towers) is split and asked again."""
+        row limit (apartment towers) is split and asked again.
+
+        A chunk holds as many clauses as fit the WHERE length limit. A
+        single clause over the limit (an absurdly long input) is left
+        out: its address then reads as not found, where sending it
+        would fail the call for every other address too."""
         rows: List[Dict[str, Any]] = []
-        pending = [
-            clauses[i : i + self.ADDRESS_CHUNK]
-            for i in range(0, len(clauses), self.ADDRESS_CHUNK)
-        ]
+        pending: List[List[str]] = []
+        size = 0
+        for c in clauses:
+            if len(c) > self.ADDRESS_WHERE_MAX:
+                continue
+            if (
+                not pending
+                or len(pending[-1]) >= self.ADDRESS_CHUNK
+                or size + len(c) + 4 > self.ADDRESS_WHERE_MAX
+            ):
+                pending.append([])
+                size = 0
+            pending[-1].append(c)
+            size += len(c) + 4
         while pending:
             chunk = pending.pop(0)
             self._check_budget()
@@ -1892,7 +1910,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             for i in missed:
                 p = parsed[i]
                 m = match_rows(p, by_number, is_loose=True)
-                if m.status == "not_found":
+                if m.status == "not_found" and not m.candidates:
                     m.candidates = close_streets(p, by_number)
                     if m.candidates:
                         m.notes.append(

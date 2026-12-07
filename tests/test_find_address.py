@@ -441,3 +441,154 @@ class TestTool:
         )
         assert result.success, result.error_message
         assert result.structured_content["summary"]["matched"] == 2
+
+
+# ── review of 2026-12-07: wrong street, dropped unit, over-long WHERE ──
+
+
+class TestSpellingMatchKeepsDirectionAndType:
+    """The second, spelling-tolerant pass matched on the street name
+    alone: 632 E 6th Ave came back as 632 W 6TH AVE, 'matched', with
+    the Downtown council (E 6th is Fairview)."""
+
+    def test_a_contradicted_direction_is_offered_not_matched(self):
+        m = match_rows(
+            parse_address("632 E 6th Ave"),
+            [row(632, "6TH", direction="W")],
+            is_loose=True,
+        )
+        assert m.status == "not_found"
+        assert m.row is None
+        assert m.candidates == ["632 W 6TH AVE"]
+        assert "direction" in m.notes[0]
+
+    def test_a_contradicted_street_type_is_offered_not_matched(self):
+        m = match_rows(
+            parse_address("100 Birch St"),
+            [row(100, "BIRCH", "RD")],
+            is_loose=True,
+        )
+        assert m.status == "not_found"
+        assert m.candidates == ["100 BIRCH RD"]
+
+    def test_the_street_that_agrees_wins_over_the_one_that_does_not(self):
+        m = match_rows(
+            parse_address("632 E 6th Ave"),
+            [row(632, "6TH", direction="W"), row(632, "6TH", direction="E")],
+            is_loose=True,
+        )
+        assert m.status == "matched"
+        assert m.row["PREFIX_DIRECTIONAL"] == "E"
+
+    def test_spelling_alone_still_matches(self):
+        m = match_rows(
+            parse_address("1500 OMalley Rd"),
+            [row(1500, "O'MALLEY", "RD", "E")],
+            is_loose=True,
+        )
+        assert m.status == "matched"
+
+    def test_a_direction_the_layer_does_not_store_contradicts_nothing(self):
+        m = match_rows(
+            parse_address("1500 W OMalley Rd"),
+            [row(1500, "O'MALLEY", "RD")],
+            is_loose=True,
+        )
+        assert m.status == "matched"
+
+    @pytest.mark.asyncio
+    async def test_the_tool_reports_it_as_not_found(self, plugin):
+        serve(plugin, [row(632, "6TH", direction="W")])
+        result = await plugin.execute_tool(
+            "find_address", {"addresses": ["632 E 6th Ave"]}
+        )
+        s = result.structured_content
+        rec = s["rows"][0]
+        assert rec["status"] == "not_found"
+        assert "community_council" not in rec
+        assert rec["candidates"] == ["632 W 6TH AVE"]
+        assert s["summary"]["matched"] == 0
+
+
+class TestUnitAfterAComma:
+    @pytest.mark.parametrize(
+        "text,unit",
+        [
+            ("632 W 6th Ave, Apt #5, Anchorage", "5"),
+            ("632 W 6th Ave, Ste. 150", "150"),
+            ("632 W 6th Ave, # 12", "12"),
+            ("632 W 6th Ave, #12", "12"),
+            ("632 W 6th Ave, Suite 150, Anchorage, AK 99501", "150"),
+            ("632 W 6th Ave, Apt", ""),
+        ],
+    )
+    def test_unit_is_read(self, text, unit):
+        p = parse_address(text)
+        assert p.unit == unit
+        assert p.readings[0].name == "6TH"
+
+
+class TestWhereLength:
+    """Ten nearest-number clauses in one request ran to ~2,500
+    characters and WhereValidator failed the whole call."""
+
+    @pytest.mark.asyncio
+    async def test_a_batch_of_misses_answers_every_address(self, plugin):
+        from arcgis_hub.where_validator import WhereValidator
+
+        wheres = []
+
+        async def fake(layer_url, where):
+            wheres.append(WhereValidator.validate(where))
+            return {"rows": [], "cut": False}
+
+        plugin._address_rows = fake
+        streets = [
+            "W Northern Lights Blvd", "Old Seward Hwy", "E Tudor Rd",
+            "Lake Otis Pkwy", "Abbott Rd", "Minnesota Dr", "Jewel Lake Rd",
+            "E Dimond Blvd", "W Benson Blvd", "Spenard Rd", "Muldoon Rd",
+            "DeBarr Rd",
+        ]
+        addresses = [f"{9000 + i} {s}" for i, s in enumerate(streets)]
+        result = await plugin.execute_tool(
+            "find_address", {"addresses": addresses}
+        )
+        assert result.success, result.error_message
+        rows = result.structured_content["rows"]
+        assert [r["status"] for r in rows] == ["not_found"] * len(streets)
+        assert sum("BETWEEN" in w for w in wheres) > 1
+
+    @pytest.mark.asyncio
+    async def test_chunks_are_packed_by_length(self, plugin):
+        asked = []
+
+        async def fake(layer_url, where):
+            asked.append(where)
+            return {"rows": [], "cut": False}
+
+        plugin._address_rows = fake
+        clause = "x" * 600
+        await plugin._address_fetch(LAYER, [clause] * 7)
+        assert [w.count(" OR ") + 1 for w in asked] == [3, 3, 1]
+        assert all(len(w) <= 2000 for w in asked)
+
+    @pytest.mark.asyncio
+    async def test_one_absurd_address_does_not_fail_the_others(self, plugin):
+        from arcgis_hub.where_validator import WhereValidator
+
+        table = [row(632, "6TH", direction="W")]
+        answer = serve(plugin, table)
+        inner = plugin._address_rows
+
+        async def checked(layer_url, where):
+            return await inner(layer_url, WhereValidator.validate(where))
+
+        plugin._address_rows = checked
+        long_one = "700 " + " ".join(["Verylongstreetname"] * 60) + " Ave"
+        result = await plugin.execute_tool(
+            "find_address", {"addresses": ["632 W 6th Ave", long_one]}
+        )
+        assert result.success, result.error_message
+        statuses = [r["status"] for r in result.structured_content["rows"]]
+        assert statuses == ["matched", "not_found"]
+        assert answer
