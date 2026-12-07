@@ -37,7 +37,7 @@ class TestPluginAttributes:
         plugin = AnchorageGISPlugin(anchorage_config)
         assert plugin.plugin_name == "anchorage_gis"
         assert plugin.plugin_type == PluginType.OPEN_DATA
-        assert plugin.plugin_version == "1.2.0"
+        assert plugin.plugin_version == "1.4.0"
 
 
 # ── Initialization ─────────────────────────────────────────────────────
@@ -52,9 +52,10 @@ class TestGetTools:
         plugin.plugin_config = AnchorageGISPluginConfig(**anchorage_config)
         tools = plugin.get_tools()
 
-        assert len(tools) == 16
+        assert len(tools) == 17
         tool_names = [t.name for t in tools]
         assert "footprint_for_parcel" in tool_names
+        assert "find_address" in tool_names
         assert "find_gis_content" in tool_names
         assert "browse_gallery" in tool_names
         assert "search_spatial_layers" in tool_names

@@ -10,8 +10,8 @@ class AnchorageGISPluginConfig(ArcGISHubPluginConfig):
 
     The shared fields (portal_base_url, gallery_group_id, org_id,
     city_name, gallery_url, timeout) and their validators come from
-    opencontext-arcgis-hub. Added here: the two Municipality of Anchorage
-    layers footprint_for_parcel reads.
+    opencontext-arcgis-hub. Added here: the Municipality of Anchorage
+    layers footprint_for_parcel and find_address read.
     """
 
     property_item_id: str = Field(
@@ -26,5 +26,12 @@ class AnchorageGISPluginConfig(ArcGISHubPluginConfig):
         description=(
             "Portal item ID of the building-footprints layer "
             "(Buildings_Hosted) used by footprint_for_parcel"
+        ),
+    )
+    addresses_item_id: str = Field(
+        default="b00764a35800462fb337177ccbc352a2",
+        description=(
+            "Portal item ID of the address-point layer "
+            "(Addresses_Hosted) used by find_address"
         ),
     )

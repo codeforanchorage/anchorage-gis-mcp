@@ -69,6 +69,7 @@ not bulk download; for bulk data, use the ArcGIS services directly.
 | `search_layers_by_field` | Finds layers that have a field with a given name. |
 | `query_data` | Records and counts from a layer, with a WHERE filter. |
 | `find_parcel` | Looks up a parcel in any of the four MOA parcel-number formats. |
+| `find_address` | Up to 50 street addresses to their point, community council, Assembly and legislative districts, ZIP and parcel number. |
 | `spatial_query_point` | Which polygons contain a point (zone, district, flood zone). |
 | `spatial_query_polygon` | Features inside, or within a distance of, a polygon. |
 | `filter_by_polygon` | Records from one layer that fall inside named polygons of another. |

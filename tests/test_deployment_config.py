@@ -36,6 +36,21 @@ def _tfvar_int(name: str) -> int:
 
 
 @pytest.mark.parametrize("config_name", CONFIG_FILES)
+class TestInstructions:
+    """Claude Code shows a client about the first 4,090 characters of
+    a server's instructions. At 5,912 the last section -- the address
+    guidance, the most-used part -- never arrived."""
+
+    def test_they_fit_what_clients_show(self, config_name):
+        config = load_and_validate_config(str(REPO_ROOT / config_name))
+        assert len(config["instructions"]) < 4000
+
+    def test_address_guidance_comes_first(self, config_name):
+        config = load_and_validate_config(str(REPO_ROOT / config_name))
+        assert "find_address" in config["instructions"][:600]
+
+
+@pytest.mark.parametrize("config_name", CONFIG_FILES)
 class TestMcpRoutes:
     """The handler 404s any path the config does not list, so a route
     API Gateway forwards must also be in `server_mcp_paths`."""

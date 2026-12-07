@@ -1,0 +1,400 @@
+"""Reading a street address the way MOA's address-point layer stores it.
+
+Addresses_Hosted keeps an address in parts -- HOUSE_NUMBER (integer),
+PREFIX_DIRECTIONAL, STREET_NAME (bare, upper case), STREET_TYPE
+(abbreviated), UNIT_TYPE / UNIT_ID -- and one row per unit. A caller has
+"632 West 6th Avenue, Suite 150, Anchorage, AK 99501". Everything here
+is pure: text in, parts and candidate matches out. The plugin does the
+querying.
+
+What makes this more than a split on spaces, all from the live layer:
+street names that end in a street type ("BAXTER TERRACE", "ARCTIC SPUR",
+"KING'S WAY" DR), names that begin with a direction ("NORTH STAR"),
+streets named for a letter that is also a direction ("E ST", "N ST"),
+and a city that is also a street ("EAGLE RIVER" RD). So the parse keeps
+every reading that could be right and the match decides between them.
+"""
+
+import difflib
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+DIRECTIONS = {
+    "N": "N", "NORTH": "N",
+    "S": "S", "SOUTH": "S",
+    "E": "E", "EAST": "E",
+    "W": "W", "WEST": "W",
+}
+
+# Every STREET_TYPE the layer uses (2026-12-07), and what people write.
+STREET_TYPES = {
+    "AVE": "AVE", "AVENUE": "AVE", "AV": "AVE",
+    "BLVD": "BLVD", "BOULEVARD": "BLVD",
+    "BND": "BND", "BEND": "BND",
+    "CIR": "CIR", "CIRCLE": "CIR",
+    "CT": "CT", "COURT": "CT",
+    "DR": "DR", "DRIVE": "DR",
+    "HWY": "HWY", "HIGHWAY": "HWY",
+    "LN": "LN", "LANE": "LN",
+    "LOOP": "LOOP",
+    "PKWY": "PKWY", "PARKWAY": "PKWY", "PKY": "PKWY",
+    "PL": "PL", "PLACE": "PL",
+    "RD": "RD", "ROAD": "RD",
+    "SPUR": "SPUR",
+    "ST": "ST", "STREET": "ST", "STR": "ST",
+    "TER": "TER", "TERRACE": "TER",
+    "TRL": "TRL", "TRAIL": "TRL",
+    "WAY": "WAY",
+}
+
+# Words that introduce a unit, mapped to nothing: only the id after
+# them is matched (the layer's UNIT_TYPE vocabulary -- APT, STE, UNIT,
+# BLDG, TRLR, COND, ... -- is not what callers write).
+UNIT_WORDS = frozenset(
+    {
+        "APT", "APARTMENT", "STE", "SUITE", "UNIT", "BLDG", "BUILDING",
+        "TRLR", "TRAILER", "SPC", "SPACE", "LOT", "RM", "ROOM", "NO",
+        "COND", "CONDO", "DUPL", "HNGR", "HANGAR", "FL", "FLOOR",
+    }
+)
+
+# Places a caller may append after the street. Longest first.
+CITIES = (
+    ("JOINT", "BASE", "ELMENDORF", "RICHARDSON"),
+    ("PETERS", "CREEK"),
+    ("EAGLE", "RIVER"),
+    ("BIRD", "CREEK"),
+    ("ANCHORAGE",),
+    ("CHUGIAK",),
+    ("GIRDWOOD",),
+    ("EKLUTNA",),
+    ("INDIAN",),
+    ("PORTAGE",),
+    ("JBER",),
+)
+
+_ORDINAL_RE = re.compile(r"^(\d+)(ST|ND|RD|TH)?$")
+
+
+def _ordinal(n: int) -> str:
+    if 10 <= n % 100 <= 13:
+        return f"{n}TH"
+    return str(n) + {1: "ST", 2: "ND", 3: "RD"}.get(n % 10, "TH")
+
+
+def loose(name: Any) -> str:
+    """A street name reduced to what survives spelling habits:
+    O'MALLEY = OMALLEY, MT = MOUNT, ST JOHN'S = SAINT JOHNS,
+    MC KINLEY = MCKINLEY."""
+    words = re.sub(r"[^A-Z0-9 ]", "", str(name or "").upper()).split()
+    swap = {"MT": "MOUNT", "ST": "SAINT", "FT": "FORT"}
+    if words:
+        words[0] = swap.get(words[0], words[0])
+    return "".join(words)
+
+
+@dataclass
+class Reading:
+    """One way to read the street part: direction, name, type."""
+
+    name: str
+    direction: str = ""
+    street_type: str = ""
+
+
+@dataclass
+class ParsedAddress:
+    raw: str
+    house_number: Optional[int] = None
+    unit: str = ""
+    # Most literal reading first.
+    readings: List[Reading] = field(default_factory=list)
+    problem: str = ""
+
+    @property
+    def names(self) -> List[str]:
+        return list(dict.fromkeys(r.name for r in self.readings))
+
+
+def parse_address(raw: Any) -> ParsedAddress:
+    text = " ".join(str(raw or "").upper().split())
+    parsed = ParsedAddress(raw=str(raw or "").strip())
+    if not text:
+        parsed.problem = "empty"
+        return parsed
+
+    segments = [s.strip() for s in text.split(",") if s.strip()]
+    tokens = re.sub(r"[.]", "", segments[0]).split()
+    # "... Ave, Ste 150, Anchorage": a later segment may be the unit.
+    for seg in segments[1:]:
+        words = seg.replace("#", " # ").split()
+        if words and (words[0] in UNIT_WORDS or words[0] == "#"):
+            if len(words) > 1:
+                parsed.unit = words[1].lstrip("#")
+
+    if not tokens or not re.fullmatch(r"\d{1,6}", tokens[0]):
+        parsed.problem = "no_house_number"
+        return parsed
+    parsed.house_number = int(tokens[0])
+    tokens = tokens[1:]
+    if tokens and tokens[0] == "1/2":
+        tokens = tokens[1:]
+
+    # Trailing ZIP / state / city when no commas separated them.
+    if tokens and re.fullmatch(r"\d{5}(-\d{4})?", tokens[-1]):
+        tokens = tokens[:-1]
+    if tokens and tokens[-1] in ("AK", "ALASKA"):
+        tokens = tokens[:-1]
+    for city in CITIES:
+        n = len(city)
+        if len(tokens) > n and tuple(tokens[-n:]) == city:
+            # "17041 EAGLE RIVER RD" does not end in the city, and
+            # "100 EAGLE RIVER" keeps it: something must be left.
+            tokens = tokens[:-n]
+            break
+
+    # A unit written inline: "... AVE STE 150", "... AVE #150".
+    for i, tok in enumerate(tokens):
+        if i == 0:
+            continue
+        if tok.startswith("#") and len(tok) > 1:
+            parsed.unit = parsed.unit or tok[1:]
+            tokens = tokens[:i]
+            break
+        if (tok in UNIT_WORDS or tok == "#") and i + 1 < len(tokens):
+            # "SPACE" and "LOT" are unit words only before an id that
+            # ends the address; "1200 PARKING LOT RD" is not a unit.
+            if i + 2 == len(tokens):
+                parsed.unit = parsed.unit or tokens[i + 1].lstrip("#")
+                tokens = tokens[:i]
+                break
+    if not tokens:
+        parsed.problem = "no_street"
+        return parsed
+
+    def name_of(words: List[str]) -> str:
+        out = []
+        for w in words:
+            m = _ORDINAL_RE.match(w)
+            out.append(_ordinal(int(m.group(1))) if m else w)
+        return " ".join(out)
+
+    readings: List[Reading] = []
+
+    def add(direction: str, words: List[str], street_type: str) -> None:
+        if not words:
+            return
+        r = Reading(name_of(words), direction, street_type)
+        if r not in readings:
+            readings.append(r)
+
+    lead = DIRECTIONS.get(tokens[0]) if len(tokens) > 1 else None
+    tail = STREET_TYPES.get(tokens[-1]) if len(tokens) > 1 else None
+    if lead and tail:
+        add(lead, tokens[1:-1], tail)
+    if tail:
+        add("", tokens[:-1], tail)
+    if lead:
+        add(lead, tokens[1:], "")
+    add("", tokens, "")
+    parsed.readings = readings
+    if not readings:
+        parsed.problem = "no_street"
+    return parsed
+
+
+def like_pattern(name: Any) -> Optional[str]:
+    """A LIKE pattern that finds a street name however it is
+    punctuated or spaced (OMALLEY -> O%M%A%L%L%E%Y finds O'MALLEY), or
+    None for a name too short to search this way. Letters and digits
+    only, so it is safe inside a quoted SQL literal."""
+    letters = loose(name)
+    if len(letters) < 4:
+        return None
+    return "%".join(letters)
+
+
+def _blank(value: Any) -> bool:
+    return value is None or str(value).strip() == ""
+
+
+def _street_key(row: Dict[str, Any]) -> Tuple[str, str, str, str]:
+    return (
+        str(row.get("PREFIX_DIRECTIONAL") or "").strip(),
+        str(row.get("STREET_NAME") or "").strip(),
+        str(row.get("STREET_TYPE") or "").strip(),
+        str(row.get("SUFFIX_DIRECTIONAL") or "").strip(),
+    )
+
+
+def street_label(key: Iterable[str], house_number: Any = None) -> str:
+    parts = [str(house_number)] if house_number is not None else []
+    parts += [p for p in key if p]
+    return " ".join(parts)
+
+
+def _fits(reading: Reading, key: Tuple[str, str, str, str]) -> bool:
+    """Does a street carry everything this reading states?"""
+    direction, name, street_type, _ = key
+    if name != reading.name:
+        return False
+    if reading.direction and direction != reading.direction:
+        return False
+    if reading.street_type and street_type != reading.street_type:
+        return False
+    return True
+
+
+@dataclass
+class Match:
+    status: str  # matched | ambiguous | not_found
+    row: Optional[Dict[str, Any]] = None
+    unit_count: int = 0
+    notes: List[str] = field(default_factory=list)
+    candidates: List[str] = field(default_factory=list)
+
+
+def match_rows(
+    parsed: ParsedAddress, rows: List[Dict[str, Any]], is_loose: bool = False
+) -> Match:
+    """Pick the address point for ``parsed`` from rows that share its
+    house number. ``is_loose`` compares street names by ``loose``."""
+    number = parsed.house_number
+    rows = [r for r in rows if r.get("HOUSE_NUMBER") == number]
+    streets: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+    for r in rows:
+        streets.setdefault(_street_key(r), []).append(r)
+
+    chosen: List[Tuple[str, str, str, str]] = []
+    if is_loose:
+        wanted = {loose(n) for n in parsed.names}
+        chosen = [k for k in streets if loose(k[1]) in wanted]
+    else:
+        # The first reading any street satisfies wins: readings run from
+        # the most specific (direction + name + type) to the bare words.
+        for reading in parsed.readings:
+            chosen = [k for k in streets if _fits(reading, k)]
+            if chosen:
+                break
+    if not chosen:
+        return Match("not_found")
+
+    notes: List[str] = []
+    if len(chosen) > 1:
+        # 300 E 5TH AVE and 300 W 5TH AVE are different places. What the
+        # caller wrote may still settle it.
+        best = parsed.readings[0] if parsed.readings else None
+        narrowed = [
+            k
+            for k in chosen
+            if best
+            and (not best.direction or k[0] == best.direction)
+            and (not best.street_type or k[2] == best.street_type)
+        ]
+        if len(narrowed) == 1:
+            chosen = narrowed
+        else:
+            return Match(
+                "ambiguous",
+                candidates=sorted(street_label(k, number) for k in chosen),
+                notes=[
+                    "More than one street has this number. Repeat with "
+                    "the direction (E/W/N/S) and street type (AVE/ST/...)."
+                ],
+            )
+
+    key = chosen[0]
+    group = streets[key]
+    # Active before temporary, then the building itself before a unit.
+    group.sort(
+        key=lambda r: (
+            r.get("STATUS") != "A",
+            not _blank(r.get("UNIT_ID")),
+            str(r.get("UNIT_ID") or ""),
+        )
+    )
+    units = [r for r in group if not _blank(r.get("UNIT_ID"))]
+    row = group[0]
+    if parsed.unit:
+        want = parsed.unit.upper()
+        exact = [
+            r for r in units if str(r.get("UNIT_ID")).strip().upper() == want
+        ]
+        if exact:
+            row = exact[0]
+        else:
+            notes.append(
+                f"Unit {parsed.unit} is not an address point here "
+                f"({len(units)} unit record(s) exist); "
+                + (
+                    "the building's own point is given."
+                    if _blank(row.get("UNIT_ID"))
+                    else "another unit's point is given."
+                )
+            )
+    elif units and not _blank(row.get("UNIT_ID")):
+        notes.append(
+            f"Every address point here is a unit ({len(units)}); the "
+            f"first is given. Units of one building share its districts."
+        )
+    best = parsed.readings[0] if parsed.readings else None
+    if best and best.direction and key[0] and key[0] != best.direction:
+        notes.append(f"Stored direction is {key[0]}, not {best.direction}.")
+    if best and best.street_type and key[2] and key[2] != best.street_type:
+        notes.append(f"Stored street type is {key[2]}, not {best.street_type}.")
+    if is_loose:
+        notes.append(f"Matched on spelling: stored as {key[1]}.")
+    return Match("matched", row=row, unit_count=len(units), notes=notes)
+
+
+def close_streets(
+    parsed: ParsedAddress, rows: List[Dict[str, Any]], limit: int = 4
+) -> List[str]:
+    """Streets with this house number whose names resemble the one
+    asked for (a typo, a missing word)."""
+    number = parsed.house_number
+    by_loose: Dict[str, Tuple[str, str, str, str]] = {}
+    for r in rows:
+        if r.get("HOUSE_NUMBER") == number:
+            by_loose.setdefault(loose(_street_key(r)[1]), _street_key(r))
+    # Also without the last word: "632 W 6TH STRET" is 6TH with a
+    # misspelt street type. Offered as a candidate, never matched: the
+    # same rule would turn "200 EAGLE GLACIER" into 200 EAGLE ST.
+    wanted = list(parsed.names)
+    wanted += [n.rsplit(" ", 1)[0] for n in parsed.names if " " in n]
+    out: List[str] = []
+    for name in dict.fromkeys(wanted):
+        hits = [loose(name)] if loose(name) in by_loose else []
+        hits += difflib.get_close_matches(
+            loose(name), list(by_loose), n=limit, cutoff=0.75
+        )
+        for hit in hits:
+            label = street_label(by_loose[hit], number)
+            if label not in out:
+                out.append(label)
+    return out[:limit]
+
+
+def nearest_numbers(
+    parsed: ParsedAddress, rows: List[Dict[str, Any]], limit: int = 4
+) -> List[str]:
+    """The house numbers nearest the one asked for, on the same street."""
+    number = parsed.house_number or 0
+    seen: Dict[Tuple[int, Tuple[str, str, str, str]], None] = {}
+
+    def fits_loosely(reading: Reading, key: Tuple[str, str, str, str]) -> bool:
+        return _fits(
+            Reading(loose(reading.name), reading.direction, reading.street_type),
+            (key[0], loose(key[1]), key[2], key[3]),
+        )
+
+    for r in rows:
+        n = r.get("HOUSE_NUMBER")
+        if isinstance(n, int) and any(
+            fits_loosely(reading, _street_key(r))
+            for reading in parsed.readings
+        ):
+            seen.setdefault((n, _street_key(r)), None)
+    ranked = sorted(seen, key=lambda item: (abs(item[0] - number), item[0]))
+    return [street_label(key, n) for n, key in ranked[:limit]]

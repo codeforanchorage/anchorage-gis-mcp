@@ -106,8 +106,9 @@ try:
     tools = [t["name"] for t in r["result"]["tools"]]
     check(
         "tools/list",
-        len(tools) == 16
-        and "anchorage_gis__footprint_for_parcel" in tools,
+        len(tools) == 17
+        and "anchorage_gis__footprint_for_parcel" in tools
+        and "anchorage_gis__find_address" in tools,
         f"{len(tools)} tools",
     )
     schemas = {
@@ -356,6 +357,50 @@ try:
 except Exception as e:
     check("assessor trap banner present", False, repr(e))
 
+# 19a. find_address: an address as people write it -> point + districts
+try:
+    r = call_tool("find_address", {"addresses": [
+        "632 West 6th Avenue, Anchorage, AK 99501",
+        "1 Nosuchstreet Ln",
+    ]})
+    sc = r.get("result", {}).get("structuredContent") or {}
+    rows = sc.get("rows") or [{}, {}]
+    hall = rows[0]
+    ok = (
+        hall.get("status") == "matched"
+        and hall.get("community_council") == "Downtown"
+        and isinstance(hall.get("lon"), float)
+        and bool(hall.get("parcel_id"))
+        and rows[1].get("status") == "not_found"
+        and sc.get("summary", {}).get("matched") == 1
+    )
+    check("find_address: City Hall matched, a bogus street is not", ok,
+          json.dumps(hall)[:120])
+except Exception as e:
+    check("find_address: City Hall matched, a bogus street is not", False,
+          repr(e))
+
+# 19b. layer_index reaches a layer other than 0, and the default says
+# which layers it did not read
+SCHOOLS = "2de9048dd9434d1cbd1a91d66c6d3593"  # points + 3 area layers
+try:
+    r0 = call_tool("query_data", {"item_id": SCHOOLS, "limit": 1})
+    r1 = call_tool("spatial_query_point", {
+        "item_id": SCHOOLS, "layer_index": 1,
+        "lon": -149.8632, "lat": 61.2176,
+    })
+    codes = [
+        c.get("code")
+        for c in (r0.get("result", {}).get("structuredContent") or {})
+        .get("caveats", [])
+    ]
+    ok = "other_layers" in codes and "School_Name" in text_of(r1)
+    check("layer_index: attendance area found; default names the others",
+          ok, f"caveats={codes}")
+except Exception as e:
+    check("layer_index: attendance area found; default names the others",
+          False, repr(e))
+
 
 # -- modern era (MCP 2026-07-28, stateless, per-request _meta) ------------
 # Everything above rides the legacy initialize handshake. claude.ai and
@@ -459,7 +504,7 @@ try:
     names = [t["name"] for t in res.get("tools", [])]
     ok = (
         status == 200
-        and len(names) == 16
+        and len(names) == 17
         and res.get("resultType") == "complete"
         and res.get("ttlMs") == 300_000
         and res.get("cacheScope") == "public"

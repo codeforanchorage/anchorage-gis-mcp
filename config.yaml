@@ -1,6 +1,6 @@
 ---
 server_name: "Anchorage GIS MCP"
-server_version: "1.3.0"
+server_version: "1.4.0"
 
 # Largest request body accepted, in bytes (HTTP 413 above it). This is the
 # ONLY body limit below API Gateway's 10 MB: the fleet WAF exempts this
@@ -31,105 +31,62 @@ server_mcp_paths:
 # /mcp route, and any Copilot/GCC connector if one is added) -- the text is
 # model-agnostic. It pushes the model to DECOMPOSE multi-step spatial
 # questions and answer them from these datasets rather than escalating.
+# KEEP IT UNDER 4,000 CHARACTERS, most-used guidance first: Claude Code
+# shows a client only about the first 4,090 characters of a server's
+# instructions. At 5,912 the address section, added last, was cut off
+# entirely (tests/test_deployment_config.py checks the length).
 instructions: |
-  You are connected to the Municipality of Anchorage GIS. These tools can
-  answer multi-step spatial and quantitative questions about Anchorage
-  entirely from official GIS layers. Do the work with these tools before
-  considering any escalation or hand-off -- escalate ONLY if, after
-  searching, a dataset the question genuinely requires does not exist here.
+  You are connected to the Municipality of Anchorage GIS. Answer spatial
+  and quantitative questions about Anchorage from these official layers.
+  Escalate or hand off ONLY if, after searching, a dataset the question
+  needs does not exist here.
+
+  Street addresses -- start with find_address:
+  - find_address(addresses=[...]) takes up to 50 addresses and returns,
+    for each, its point (lon/lat), community council, Assembly district,
+    state house and senate districts, ZIP and parcel number. "Which
+    council / district is this address in" is that ONE call. Do not write
+    WHERE clauses on the address layer for it.
+  - Any other boundary at an address or a lon/lat (zoning, service area,
+    flood zone, school attendance area) is ONE spatial_query_point call
+    on the boundary layer with that point. Do NOT download boundary
+    polygons to test containment yourself.
 
   General workflow:
-  1. find_gis_content / search_spatial_layers to DISCOVER the relevant
-     layers by topic (e.g. "parks", "population", "census", "trails"). Do
-     not assume a layer is missing until you have searched for it.
-  2. get_layer_schema on each layer you will query, to read the REAL,
-     case-sensitive field names before writing any WHERE clause.
-  3. Run the query/aggregation, then state the number plainly.
+  1. find_gis_content / search_spatial_layers to DISCOVER layers by topic
+     ("parks", "zoning", "trails"). Do not assume a layer is missing
+     until you have searched.
+  2. get_layer_schema to read the REAL, case-sensitive field names before
+     writing a WHERE clause.
+  3. Run the query or aggregation and state the number plainly, with any
+     caveat the tool returned (truncation, coverage, a layer being
+     reloaded).
+  A service can hold several layers; the data tools read layer 0 unless
+  you pass layer_index. Heed an other_layers note.
 
-  Proximity questions -- "within / near / X distance of":
-  - "How many <features> within <N miles/feet> of <a place/layer>" is a
-    BUFFER query. Use spatial_query_polygon with distance=<N> and
-    units='miles' (or 'feet'/'meters'/'kilometers'), targeting the layer
-    you are counting and filtering on the place layer. The buffer is
-    applied server-side; you do NOT need to compute geometry yourself.
-  - To bucket/total by proximity (e.g. population per park within a
-    distance), use aggregate_by_polygon with buffer_distance + buffer_units.
+  Proximity -- "within / near N miles of":
+  - Counting features within a distance of a place is a BUFFER query:
+    spatial_query_polygon on the layer being counted, with
+    filter_item_id=<place layer>, distance=<N>, units='miles' (or feet,
+    meters, kilometers). The buffer is applied server-side.
+  - To total by proximity (population within half a mile of each park):
+    aggregate_by_polygon with buffer_distance and buffer_units, a POINT
+    layer as source (census block centroids, addresses) and
+    sum_fields=[<field>].
 
-  Worked example -- "how many people live within half a mile of a park":
-    a. find_gis_content("parks") -> get the parks layer item id.
-    b. find_gis_content("population") or "census" -> get a population layer
-       (census blocks/tracts carry a population field; address or
-       block-centroid POINT layers work best as the source to sum).
-    c. If population is a polygon/area layer: spatial_query_polygon on the
-       population layer, filter_item_id=<parks>, distance=0.5, units='miles',
-       then sum the population field across returned features.
-       If population is a point layer: aggregate_by_polygon with
-       source=<population points>, aggregation=<parks>, buffer_distance=0.5,
-       buffer_units='miles', sum_fields=[<population field>].
-    d. Report the total. Note any caveats the tool surfaces (coverage,
-       small samples, capped fetches) rather than omitting them.
-
-  Lot-coverage -- "what share of each X is covered by Y" questions:
-  - "How many <parcels> with under <N>% <building/pavement> coverage" is a
-    coverage_by_polygon call -- NOT something to escalate or write code for.
-    It spatially sums overlay area per target / target area, so it works even
-    when the overlay (e.g. footprints) has no parcel id. Read the headline
-    "N of M targets in band" count.
-
-  Worked example -- "religious parcels with under 40% building coverage":
-    a. find_gis_content("parcels") -> parcels layer; get_layer_schema for the
-       land-use field, a parcel id, and an area field (usually Shape__Area).
-    b. find_gis_content("buildings") -> building-footprints layer.
-    c. coverage_by_polygon(target_item_id=<parcels>, overlay_item_id=<bldgs>,
-       target_id_field='Parcel_ID', target_where="Land_Use='Religious'",
-       max_coverage_pct=40). Report the in-band count; note the 0%-coverage
-       (vacant) and layer-extent caveats it surfaces.
-
-  Single-parcel lot coverage / ADU questions:
-  - "What % of THIS lot is built?", "can an ADU fit on parcel X?", "how
-    much more footprint is allowed at <address>?" is ONE call:
-    footprint_for_parcel(parcel_id=...). It accepts any MOA parcel-ID
-    format, clips buildings shared across attached/zero-lot-line rows to
-    the lot line, and returns true coverage, the district's max-coverage
-    cap, and the footprint headroom under it (plus the conditional 50%
-    small-lot figure in R-1 / R-1A). In R-2M, R-3, R-3A and R-4 the cap
-    depends on the dwelling type: report the cap_source caveat, which
-    names both figures. If you only have an address, first resolve it to a
-    Parcel_ID (query the parcel layer on Parcel_Address). Use
-    coverage_by_polygon only for BULK screening across many parcels;
-    footprint_for_parcel is the accurate single-parcel answer. Report its
-    caveats: headroom is a footprint envelope -- setbacks and the ADU
-    floor-area cap are separate constraints.
-
-  "Which district is this address in" questions:
-  - Community council, Assembly district and state legislative district
-    for a STREET ADDRESS are ONE query_data call on the address-point
-    layer Addresses_Hosted (find_gis_content("addresses")). Every
-    address point already carries them: Council (community council),
-    Assembly_Section (Assembly district), District (state house
-    district), Senate (state senate district). Example:
-      query_data(item_id=<Addresses_Hosted>,
-        where="STREET_ADDRESS = '632 W 6TH AVE'",
-        out_fields="FULL_ADDRESS,Council,Assembly_Section,District,Senate")
-    STREET_ADDRESS is number, directional, street name and abbreviated
-    type, with no city or ZIP; a suite or unit is a separate row. If
-    that matches nothing, try the parts:
-    where="HOUSE_NUMBER = 632 AND STREET_NAME = '6TH'" (STREET_NAME is
-    the bare name: no directional, no AVE/ST).
-  - For any other boundary (zoning district, service area, flood zone,
-    school attendance zone), or when you have a lon/lat instead of an
-    address, it is ONE spatial_query_point call on the boundary layer.
-    The server tests containment and returns the polygon(s) holding the
-    point. The council and Assembly boundary layers are titled
-    CommunityCouncil_Links_Hosted and AssemblyDistrict_Links_Hosted;
-    zoning is Zoning_Hosted.
-  - To get a lon/lat for an address, run the Addresses_Hosted query
-    above with return_geometry=true, limit=1, then pass that point to
-    spatial_query_point. For several addresses, repeat per address.
-  - Do NOT download the boundary polygons (query_data with
-    return_geometry=true) to test containment yourself, and do not
-    re-fetch them per address: that is dozens of calls for an answer one
-    call gives.
+  Lot coverage:
+  - ONE parcel ("what % of this lot is built", "can an ADU fit"):
+    footprint_for_parcel(parcel_id=...). It clips buildings to the lot
+    line and returns coverage, the zoning district's cap and the
+    headroom under it. From an address, get parcel_id from find_address
+    first. Report its caveats: in R-2M, R-3, R-3A and R-4 the cap depends
+    on the dwelling type (cap_source names both figures), and headroom is
+    footprint only -- setbacks and the ADU floor-area cap are separate.
+  - MANY parcels ("religious parcels under 40% building coverage"):
+    coverage_by_polygon(target_item_id=<parcels>,
+    overlay_item_id=<buildings>, target_id_field='Parcel_ID',
+    target_where="Land_Use='Religious'", max_coverage_pct=40). Read the
+    "N of M targets in band" count. Do not write code for this.
 
   All tools are READ-ONLY and safe to call without confirmation.
 

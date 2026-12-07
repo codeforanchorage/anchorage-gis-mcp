@@ -6,8 +6,9 @@ discovery, schema, attribute and spatial queries, the polygon analytics,
 upstream resilience, structured output -- lives in the
 `opencontext-arcgis-hub` package (`arcgis_hub.plugin.ArcGISHubPlugin`).
 This module holds only what is specific to Anchorage: MOA wording, the
-municipal bounding box, the assessor-layer banner, and the two parcel
-tools (`find_parcel`, `footprint_for_parcel`).
+municipal bounding box, the assessor-layer banner, the two parcel
+tools (`find_parcel`, `footprint_for_parcel`), and the address lookup
+(`find_address`; its parser is in `addresses.py`).
 
 To change shared behaviour, change it in opencontext-arcgis-hub, tag a
 release, and move the pin in requirements.txt / pyproject.toml.
@@ -29,6 +30,13 @@ from arcgis_hub.plugin import (  # noqa: F401  (re-exported for tests)
 )
 from arcgis_hub.where_validator import OutFieldsValidator, WhereValidator
 from core.interfaces import ToolDefinition, ToolInputError
+from plugins.anchorage_gis.addresses import (
+    close_streets,
+    like_pattern,
+    match_rows,
+    nearest_numbers,
+    parse_address,
+)
 from plugins.anchorage_gis.config_schema import AnchorageGISPluginConfig
 
 logger = logging.getLogger(__name__)
@@ -49,7 +57,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.2.0"
+    plugin_version = "1.4.0"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -283,7 +291,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         "Could not read a parcel ID from {parcel_id!r}. Pass the parcel "
         "ID on its own, like '001-213-29', '00121329', or '00121329000' "
         "(5 to 11 digits). An address is not a parcel ID: resolve it "
-        "first with query_data on the parcel layer's Parcel_Address."
+        "first with find_address, which returns the parcel_id."
     )
 
     @staticmethod
@@ -1698,6 +1706,433 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             "result": payload,
             "caveats": caveats,
         }
+    # ── find_address: street address -> point, districts, parcel ─────────
+    #
+    # The commonest thing Claude.ai users did with this server in
+    # November 2026 was turn street addresses into community councils:
+    # about 100 addresses in one session, by hand-built WHERE clauses on
+    # the address layer (one hit the 2,000-character limit), with misses
+    # on anything the layer spells differently. Every address point
+    # already carries its council, Assembly district, legislative
+    # districts and parcel number, so one call answers all of it.
+
+    ADDRESS_MAX = 50
+    # Addresses per upstream request (each adds ~80 characters to the
+    # WHERE clause, which WhereValidator caps at 2,000).
+    ADDRESS_CHUNK = 10
+    ADDRESS_ROW_LIMIT = 2000
+    # How far either side of a house number to look for the nearest
+    # address points when the number itself is not one.
+    ADDRESS_NEAR_SPAN = 300
+    ADDRESS_FIELDS = (
+        "FULL_ADDRESS",
+        "HOUSE_NUMBER",
+        "PREFIX_DIRECTIONAL",
+        "STREET_NAME",
+        "STREET_TYPE",
+        "SUFFIX_DIRECTIONAL",
+        "UNIT_TYPE",
+        "UNIT_ID",
+        "ZIPCODE",
+        "PARCEL_NUM_FORMATTED",
+        "STATUS",
+        "Council",
+        "Assembly_Section",
+        "District",
+        "Senate",
+        "GRIDNUM",
+        "GENERAL_AREA",
+    )
+
+    @staticmethod
+    def _sql_list(values: List[str]) -> str:
+        return ",".join("'" + v.replace("'", "''") + "'" for v in values)
+
+    async def _address_rows(self, layer_url: str, where: str) -> Dict[str, Any]:
+        data = await self._request_json_with_retry(
+            f"{layer_url}/query",
+            method="post",
+            data={
+                "f": "json",
+                "where": WhereValidator.validate(where),
+                "outFields": ",".join(self.ADDRESS_FIELDS),
+                "returnGeometry": "true",
+                "outSR": "4326",
+                # The building's own point (blank unit) sorts first, so a
+                # tower with more units than the row limit keeps it.
+                "orderByFields": "HOUSE_NUMBER,UNIT_ID",
+                "resultRecordCount": str(self.ADDRESS_ROW_LIMIT),
+            },
+        )
+        rows = []
+        for f in data.get("features") or []:
+            row = dict(f.get("attributes") or {})
+            geom = f.get("geometry") or {}
+            row["__lon__"], row["__lat__"] = geom.get("x"), geom.get("y")
+            rows.append(row)
+        return {
+            "rows": rows,
+            "cut": bool(data.get("exceededTransferLimit"))
+            or len(rows) >= self.ADDRESS_ROW_LIMIT,
+        }
+
+    async def _address_fetch(
+        self, layer_url: str, clauses: List[str]
+    ) -> List[Dict[str, Any]]:
+        """Rows for OR-ed clauses, a chunk at a time; a chunk cut at the
+        row limit (apartment towers) is split and asked again."""
+        rows: List[Dict[str, Any]] = []
+        pending = [
+            clauses[i : i + self.ADDRESS_CHUNK]
+            for i in range(0, len(clauses), self.ADDRESS_CHUNK)
+        ]
+        while pending:
+            chunk = pending.pop(0)
+            self._check_budget()
+            got = await self._address_rows(layer_url, " OR ".join(chunk))
+            if got["cut"] and len(chunk) > 1:
+                half = len(chunk) // 2
+                pending[:0] = [chunk[:half], chunk[half:]]
+                continue
+            rows.extend(got["rows"])
+        return rows
+
+    def _address_record(
+        self, raw: str, match: Any, parsed: Any
+    ) -> Dict[str, Any]:
+        record: Dict[str, Any] = {"input": raw, "status": match.status}
+        row = match.row
+        if row is not None:
+            record.update(
+                {
+                    "address": row.get("FULL_ADDRESS"),
+                    "lon": row.get("__lon__"),
+                    "lat": row.get("__lat__"),
+                    "community_council": row.get("Council") or None,
+                    "assembly_district": row.get("Assembly_Section"),
+                    "house_district": row.get("District"),
+                    "senate_district": row.get("Senate") or None,
+                    "zip": row.get("ZIPCODE"),
+                    "parcel_id": row.get("PARCEL_NUM_FORMATTED") or None,
+                    "grid": row.get("GRIDNUM") or None,
+                    "area": row.get("GENERAL_AREA") or None,
+                    "unit_records": match.unit_count,
+                }
+            )
+            if row.get("STATUS") and row.get("STATUS") != "A":
+                match.notes.append(
+                    f"Address status is '{row.get('STATUS')}', not "
+                    f"active ('A')."
+                )
+        if match.candidates:
+            record["candidates"] = match.candidates
+        if match.notes:
+            record["note"] = " ".join(match.notes)
+        return record
+
+    async def _find_address(
+        self, args: Dict[str, Any]
+    ) -> Tuple[str, Dict[str, Any]]:
+        raw_list = args.get("addresses")
+        if isinstance(raw_list, str):
+            raw_list = [a for a in re.split(r"[\n;]+", raw_list)]
+        if raw_list is None and args.get("address"):
+            raw_list = [args.get("address")]
+        addresses = [
+            str(a).strip()
+            for a in (raw_list or [])
+            if a is not None and str(a).strip()
+        ]
+        if not addresses:
+            raise ToolInputError(
+                "addresses is required: a list of street addresses, e.g. "
+                "['632 W 6th Ave', '4700 Elmore Rd']."
+            )
+        if len(addresses) > self.ADDRESS_MAX:
+            raise ToolInputError(
+                f"At most {self.ADDRESS_MAX} addresses per call "
+                f"(got {len(addresses)}). Split the list."
+            )
+
+        item_id = self.plugin_config.addresses_item_id
+        layer_url = await self._resolve_layer_url(item_id)
+        parsed = [parse_address(a) for a in addresses]
+        usable = [p for p in parsed if not p.problem]
+
+        def clause(p: Any) -> str:
+            return (
+                f"(HOUSE_NUMBER = {p.house_number} AND STREET_NAME IN "
+                f"({self._sql_list(p.names)}))"
+            )
+
+        rows = await self._address_fetch(
+            layer_url, list(dict.fromkeys(clause(p) for p in usable))
+        )
+        matches: Dict[int, Any] = {}
+        for i, p in enumerate(parsed):
+            if not p.problem:
+                matches[i] = match_rows(p, rows)
+
+        # Second look for the misses: every street with that house number
+        # (spelling: OMALLEY / O'MALLEY, MT / MOUNT, a typo), then the
+        # nearest numbers on the street asked for.
+        missed = [i for i, m in matches.items() if m.status == "not_found"]
+        if missed:
+            numbers = sorted({parsed[i].house_number for i in missed})
+            by_number = await self._address_fetch(
+                layer_url,
+                [
+                    f"HOUSE_NUMBER IN ({','.join(str(n) for n in chunk)})"
+                    for chunk in (
+                        numbers[k : k + 5] for k in range(0, len(numbers), 5)
+                    )
+                ],
+            )
+            still: List[int] = []
+            for i in missed:
+                p = parsed[i]
+                m = match_rows(p, by_number, is_loose=True)
+                if m.status == "not_found":
+                    m.candidates = close_streets(p, by_number)
+                    if m.candidates:
+                        m.notes.append(
+                            "No street of that name has this number. "
+                            "Streets that do, with similar names, are in "
+                            "candidates."
+                        )
+                    else:
+                        still.append(i)
+                matches[i] = m
+            if still:
+                def near_clause(p: Any) -> str:
+                    names = " OR ".join(
+                        [f"STREET_NAME IN ({self._sql_list(p.names)})"]
+                        + [
+                            f"STREET_NAME LIKE '{pattern}'"
+                            for pattern in dict.fromkeys(
+                                like_pattern(n) for n in p.names[:2]
+                            )
+                            if pattern
+                        ]
+                    )
+                    return (
+                        f"(({names}) AND HOUSE_NUMBER BETWEEN "
+                        f"{max(p.house_number - self.ADDRESS_NEAR_SPAN, 0)}"
+                        f" AND {p.house_number + self.ADDRESS_NEAR_SPAN} "
+                        f"AND (UNIT_ID = '' OR UNIT_ID IS NULL))"
+                    )
+
+                near = await self._address_fetch(
+                    layer_url, [near_clause(parsed[i]) for i in still]
+                )
+                for i in still:
+                    m = matches[i]
+                    m.candidates = nearest_numbers(parsed[i], near)
+                    m.notes.append(
+                        "The street exists but has no address point with "
+                        "this number; the nearest numbers are in "
+                        "candidates."
+                        if m.candidates
+                        else "No street of this name has an address "
+                        f"point within {self.ADDRESS_NEAR_SPAN} of this "
+                        "number. Check the street name with "
+                        "get_distinct_values on STREET_NAME (bare name, "
+                        "upper case, no AVE/ST)."
+                    )
+
+        problems = {
+            "empty": "Empty address.",
+            "no_house_number": (
+                "No house number: an address point is looked up by its "
+                "number and street, e.g. '632 W 6th Ave'. For a place "
+                "name or an intersection there is nothing to match."
+            ),
+            "no_street": "No street name after the house number.",
+        }
+        records: List[Dict[str, Any]] = []
+        for i, raw in enumerate(addresses):
+            if parsed[i].problem:
+                records.append(
+                    {
+                        "input": raw,
+                        "status": "unreadable",
+                        "note": problems[parsed[i].problem],
+                    }
+                )
+            else:
+                records.append(
+                    self._address_record(raw, matches[i], parsed[i])
+                )
+
+        counts = {
+            s: sum(1 for r in records if r["status"] == s)
+            for s in ("matched", "ambiguous", "not_found", "unreadable")
+        }
+        caveats: List[Dict[str, Any]] = []
+        if counts["matched"] < len(records):
+            caveats.append(
+                {
+                    "code": "addresses_unresolved",
+                    "count": len(records) - counts["matched"],
+                    "message": (
+                        f"{len(records) - counts['matched']} of "
+                        f"{len(records)} address(es) did not resolve to "
+                        f"one address point; see each row's status, note "
+                        f"and candidates. Do not report a district for "
+                        f"those."
+                    ),
+                }
+            )
+        reloading = await self._reload_caveat(
+            layer_url, empty=counts["not_found"] > 0
+        )
+        if reloading:
+            caveats.insert(0, reloading)
+        structured = {
+            "query": {"addresses": addresses},
+            "summary": {"requested": len(records), **counts},
+            "rows": records,
+            "caveats": caveats,
+        }
+
+        lines = [
+            f"## Address lookup: {counts['matched']} of {len(records)} "
+            f"matched",
+            f"**Layer:** Addresses_Hosted (`{item_id}`), the "
+            f"Municipality's address points.",
+        ]
+        lines.extend(f"**NOTE:** {c['message']}" for c in caveats)
+        lines.append("")
+        for r in records:
+            if r["status"] == "matched":
+                lines.append(f"### {r['input']} -> {r['address']}")
+                lines.append(
+                    f"  point (lon, lat): {r['lon']:.6f}, {r['lat']:.6f}"
+                    if isinstance(r["lon"], (int, float))
+                    and isinstance(r["lat"], (int, float))
+                    else "  point: not recorded"
+                )
+                lines.append(
+                    f"  community council: {r['community_council']}  |  "
+                    f"Assembly district: {r['assembly_district']}  |  "
+                    f"state house district: {r['house_district']}  |  "
+                    f"state senate district: {r['senate_district']}"
+                )
+                lines.append(
+                    f"  parcel: {r['parcel_id']}  |  ZIP: {r['zip']}  |  "
+                    f"grid: {r['grid']}  |  area: {r['area']}"
+                )
+            else:
+                lines.append(f"### {r['input']} -> {r['status'].upper()}")
+            if r.get("candidates"):
+                lines.append(
+                    "  candidates: " + "; ".join(r["candidates"])
+                )
+            if r.get("note"):
+                lines.append(f"  note: {r['note']}")
+            lines.append("")
+        lines.append(
+            "_For any other boundary at a matched address (zoning, "
+            "service area, school attendance area), pass its lon/lat to "
+            "spatial_query_point. parcel_id works in find_parcel and "
+            "footprint_for_parcel, and in the Anchorage Parcels server "
+            "for ownership and value._"
+        )
+        return "\n".join(lines), structured
+
+    FIND_ADDRESS_OUTPUT_SCHEMA = {
+        "type": "object",
+        "required": ["query", "summary", "rows", "caveats"],
+        "additionalProperties": False,
+        "properties": {
+            "query": {
+                "type": "object",
+                "properties": {
+                    "addresses": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    }
+                },
+            },
+            "summary": {
+                "type": "object",
+                "required": ["requested", "matched"],
+                "properties": {
+                    "requested": {"type": "integer", "minimum": 0},
+                    "matched": {"type": "integer", "minimum": 0},
+                    "ambiguous": {"type": "integer", "minimum": 0},
+                    "not_found": {"type": "integer", "minimum": 0},
+                    "unreadable": {"type": "integer", "minimum": 0},
+                },
+            },
+            "rows": {
+                "type": "array",
+                "description": "One per address, in the order given.",
+                "items": {
+                    "type": "object",
+                    "required": ["input", "status"],
+                    "properties": {
+                        "input": {"type": "string"},
+                        "status": {
+                            "type": "string",
+                            "enum": [
+                                "matched",
+                                "ambiguous",
+                                "not_found",
+                                "unreadable",
+                            ],
+                            "description": (
+                                "Only 'matched' rows carry a location "
+                                "and districts."
+                            ),
+                        },
+                        "address": {
+                            "type": ["string", "null"],
+                            "description": "The address as MOA stores it.",
+                        },
+                        "lon": {"type": ["number", "null"]},
+                        "lat": {"type": ["number", "null"]},
+                        "community_council": {"type": ["string", "null"]},
+                        "assembly_district": {
+                            "type": ["integer", "string", "null"]
+                        },
+                        "house_district": {
+                            "type": ["integer", "string", "null"],
+                            "description": "State house district.",
+                        },
+                        "senate_district": {
+                            "type": ["string", "null"],
+                            "description": "State senate district.",
+                        },
+                        "zip": {"type": ["integer", "string", "null"]},
+                        "parcel_id": {"type": ["string", "null"]},
+                        "grid": {"type": ["string", "null"]},
+                        "area": {"type": ["string", "null"]},
+                        "unit_records": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Unit address points (apartments, "
+                                "suites) at this street address."
+                            ),
+                        },
+                        "candidates": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Near misses for a row that did not "
+                                "match: other streets with this number, "
+                                "or the nearest numbers on the street."
+                            ),
+                        },
+                        "note": {"type": "string"},
+                    },
+                },
+            },
+            "caveats": ArcGISHubPlugin._CAVEATS_SCHEMA,
+        },
+    }
+
     # ── Output schemas and tool registration ─────────────────────────────
 
     FOOTPRINT_OUTPUT_SCHEMA = {
@@ -1847,6 +2282,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     TOOL_TITLES = {
         **ArcGISHubPlugin.TOOL_TITLES,
         "find_parcel": "Find Parcel",
+        "find_address": "Find Address",
         "footprint_for_parcel": "Lot Coverage for Parcel",
     }
 
@@ -1854,6 +2290,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         **ArcGISHubPlugin.TOOL_OUTPUT_SCHEMAS,
         "coverage_by_polygon": COVERAGE_OUTPUT_SCHEMA,
         "find_parcel": FIND_PARCEL_OUTPUT_SCHEMA,
+        "find_address": FIND_ADDRESS_OUTPUT_SCHEMA,
         "footprint_for_parcel": FOOTPRINT_OUTPUT_SCHEMA,
     }
 
@@ -1969,9 +2406,44 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 "required": ["parcel_id"],
             },
         )
+        find_address = ToolDefinition(
+            name="find_address",
+            description=(
+                f"START HERE when the question begins with a {city} "
+                f"STREET ADDRESS. Give up to {self.ADDRESS_MAX} addresses "
+                f"in one call; each comes back with its point (lon/lat), "
+                f"community council, Assembly district, state house and "
+                f"senate districts, ZIP and parcel number, read from "
+                f"MOA's address points. Write addresses as people do "
+                f"('632 West 6th Avenue, Suite 150, Anchorage AK 99501'): "
+                f"direction, street type, unit, city and ZIP are handled, "
+                f"and a miss returns near matches. Do not build WHERE "
+                f"clauses on the address layer for this. For another "
+                f"boundary (zoning, service area, school attendance "
+                f"area) pass the returned lon/lat to spatial_query_point."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "addresses": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": self.ADDRESS_MAX,
+                        "description": (
+                            "Street addresses, one per entry: house "
+                            "number and street, optionally unit, city, "
+                            "ZIP. Not place names or intersections."
+                        ),
+                    },
+                },
+                "required": ["addresses"],
+            },
+        )
         tools = super()._tool_definitions()
         names = [t.name for t in tools]
         tools.insert(names.index("get_distinct_values") + 1, find_parcel)
+        tools.insert(names.index("get_distinct_values") + 2, find_address)
         tools.append(footprint_for_parcel)
         return tools
 
@@ -1980,6 +2452,8 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     ) -> Optional[Tuple[str, Dict[str, Any]]]:
         if tool_name == "find_parcel":
             return await self._find_parcel(arguments)
+        if tool_name == "find_address":
+            return await self._find_address(arguments)
         if tool_name == "footprint_for_parcel":
             return await self._footprint_for_parcel(arguments)
         return None
