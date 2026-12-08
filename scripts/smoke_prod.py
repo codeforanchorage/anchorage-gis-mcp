@@ -402,6 +402,34 @@ except Exception as e:
           False, repr(e))
 
 
+# 19c. the two-layer tools reach a layer other than 0: addresses on one
+# street counted per elementary attendance area (layer 1 of SCHOOLS,
+# whose layer 0 is the school points)
+try:
+    r = call_tool("aggregate_by_polygon", {
+        "source_item_id": "b00764a35800462fb337177ccbc352a2",
+        "source_where": "STREET_NAME='LAKE OTIS'",
+        "aggregation_item_id": SCHOOLS,
+        "aggregation_layer_index": 1,
+        "group_by_field": "School_Name",
+    })
+    summ = (r.get("result", {}).get("structuredContent") or {}).get(
+        "summary", {}
+    )
+    ok = (
+        not r.get("result", {}).get("isError")
+        and (summ.get("buckets") or 0) >= 2
+        and (summ.get("source_features") or 0) > 100
+    )
+    check("aggregation_layer_index: addresses per attendance area", ok,
+          f"buckets={summ.get('buckets')} "
+          f"source={summ.get('source_features')}"
+          if ok else json.dumps(r)[:300])
+except Exception as e:
+    check("aggregation_layer_index: addresses per attendance area",
+          False, repr(e))
+
+
 # -- modern era (MCP 2026-07-28, stateless, per-request _meta) ------------
 # Everything above rides the legacy initialize handshake. claude.ai and
 # Claude Code open with this era instead, so a regression here is invisible
