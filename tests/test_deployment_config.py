@@ -117,3 +117,23 @@ class TestCapacity:
         assert _tfvar_int("lambda_reserved_concurrency") >= _tfvar_int(
             "api_burst_limit"
         )
+
+
+class TestConfigIsARegularFile:
+    def test_config_yaml_is_not_stored_as_a_symlink(self):
+        """git held config.yaml with mode 120000 (a symlink whose target
+        was the YAML text), inherited from upstream. A Windows checkout
+        with core.symlinks=false writes it as a file; a Linux or macOS
+        clone would get a dangling link and no config."""
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent
+        if not shutil.which("git") or not (root / ".git").exists():
+            pytest.skip("not a git checkout")
+        out = subprocess.run(
+            ["git", "ls-files", "-s", "config.yaml"],
+            cwd=root, capture_output=True, text=True, check=True,
+        ).stdout
+        assert out.startswith("100644 "), out

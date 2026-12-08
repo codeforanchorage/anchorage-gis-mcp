@@ -14,6 +14,7 @@ To change shared behaviour, change it in opencontext-arcgis-hub, tag a
 release, and move the pin in requirements.txt / pyproject.toml.
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -57,7 +58,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.4.1"
+    plugin_version = "1.4.2"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -1723,6 +1724,12 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     # by length.
     ADDRESS_CHUNK = 10
     ADDRESS_WHERE_MAX = WhereValidator.MAX_LENGTH - 100
+    # House numbers per request in the second pass, which reads every
+    # address point with a number. One number has ~250 points (1,215
+    # for five, measured 2026-12-07), so four stay under the row limit;
+    # fifty in one request always hit it and were re-asked in halves.
+    ADDRESS_NUMBERS_PER_REQUEST = 4
+    ADDRESS_CONCURRENCY = 4
     ADDRESS_ROW_LIMIT = 2000
     # How far either side of a house number to look for the nearest
     # address points when the number itself is not one.
@@ -1780,39 +1787,59 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         }
 
     async def _address_fetch(
-        self, layer_url: str, clauses: List[str]
+        self,
+        layer_url: str,
+        clauses: List[str],
+        per_request: Optional[int] = None,
+        cut: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        """Rows for OR-ed clauses, a chunk at a time; a chunk cut at the
-        row limit (apartment towers) is split and asked again.
+        """Rows for OR-ed clauses, a chunk at a time, a few chunks at
+        once; a chunk cut at the row limit (apartment towers) is split
+        and asked again.
 
-        A chunk holds as many clauses as fit the WHERE length limit. A
-        single clause over the limit (an absurdly long input) is left
-        out: its address then reads as not found, where sending it
-        would fail the call for every other address too."""
-        rows: List[Dict[str, Any]] = []
-        pending: List[List[str]] = []
+        A chunk holds as many clauses as fit the WHERE length limit and
+        ``per_request``. A single clause over the length limit (an
+        absurdly long input) is left out: its address then reads as not
+        found, where sending it would fail the call for every other
+        address too. A single clause that is itself cut at the row
+        limit cannot be split: its rows are used and the clause is
+        appended to ``cut`` so the caller can say the answer is partial.
+        """
+        per_request = per_request or self.ADDRESS_CHUNK
+        chunks: List[List[str]] = []
         size = 0
         for c in clauses:
             if len(c) > self.ADDRESS_WHERE_MAX:
                 continue
             if (
-                not pending
-                or len(pending[-1]) >= self.ADDRESS_CHUNK
+                not chunks
+                or len(chunks[-1]) >= per_request
                 or size + len(c) + 4 > self.ADDRESS_WHERE_MAX
             ):
-                pending.append([])
+                chunks.append([])
                 size = 0
-            pending[-1].append(c)
+            chunks[-1].append(c)
             size += len(c) + 4
-        while pending:
-            chunk = pending.pop(0)
+
+        sem = asyncio.Semaphore(self.ADDRESS_CONCURRENCY)
+
+        async def ask(chunk: List[str]) -> List[Dict[str, Any]]:
             self._check_budget()
-            got = await self._address_rows(layer_url, " OR ".join(chunk))
-            if got["cut"] and len(chunk) > 1:
-                half = len(chunk) // 2
-                pending[:0] = [chunk[:half], chunk[half:]]
-                continue
-            rows.extend(got["rows"])
+            async with sem:
+                got = await self._address_rows(layer_url, " OR ".join(chunk))
+            if not got["cut"]:
+                return got["rows"]
+            if len(chunk) == 1:
+                if cut is not None:
+                    cut.append(chunk[0])
+                return got["rows"]
+            half = len(chunk) // 2
+            parts = await asyncio.gather(ask(chunk[:half]), ask(chunk[half:]))
+            return parts[0] + parts[1]
+
+        rows: List[Dict[str, Any]] = []
+        for part in await asyncio.gather(*(ask(c) for c in chunks)):
+            rows.extend(part)
         return rows
 
     def _address_record(
@@ -1895,68 +1922,91 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         # (spelling: OMALLEY / O'MALLEY, MT / MOUNT, a typo), then the
         # nearest numbers on the street asked for.
         missed = [i for i, m in matches.items() if m.status == "not_found"]
+        cut_clauses: List[str] = []
+        out_of_time = False
         if missed:
-            numbers = sorted({parsed[i].house_number for i in missed})
-            by_number = await self._address_fetch(
-                layer_url,
-                [
-                    f"HOUSE_NUMBER IN ({','.join(str(n) for n in chunk)})"
-                    for chunk in (
-                        numbers[k : k + 5] for k in range(0, len(numbers), 5)
-                    )
-                ],
-            )
-            still: List[int] = []
-            for i in missed:
-                p = parsed[i]
-                m = match_rows(p, by_number, is_loose=True)
-                if m.status == "not_found" and not m.candidates:
-                    m.candidates = close_streets(p, by_number)
-                    if m.candidates:
-                        m.notes.append(
-                            "No street of that name has this number. "
-                            "Streets that do, with similar names, are in "
-                            "candidates."
-                        )
-                    else:
-                        still.append(i)
-                matches[i] = m
-            if still:
-                def near_clause(p: Any) -> str:
-                    names = " OR ".join(
-                        [f"STREET_NAME IN ({self._sql_list(p.names)})"]
-                        + [
-                            f"STREET_NAME LIKE '{pattern}'"
-                            for pattern in dict.fromkeys(
-                                like_pattern(n) for n in p.names[:2]
-                            )
-                            if pattern
-                        ]
-                    )
-                    return (
-                        f"(({names}) AND HOUSE_NUMBER BETWEEN "
-                        f"{max(p.house_number - self.ADDRESS_NEAR_SPAN, 0)}"
-                        f" AND {p.house_number + self.ADDRESS_NEAR_SPAN} "
-                        f"AND (UNIT_ID = '' OR UNIT_ID IS NULL))"
-                    )
-
-                near = await self._address_fetch(
-                    layer_url, [near_clause(parsed[i]) for i in still]
+            # The exact matches above are the answer for most addresses;
+            # running out of time here must not throw them away.
+            try:
+                numbers = sorted({parsed[i].house_number for i in missed})
+                by_number = await self._address_fetch(
+                    layer_url,
+                    [f"HOUSE_NUMBER = {n}" for n in numbers],
+                    per_request=self.ADDRESS_NUMBERS_PER_REQUEST,
+                    cut=cut_clauses,
                 )
-                for i in still:
-                    m = matches[i]
-                    m.candidates = nearest_numbers(parsed[i], near)
-                    m.notes.append(
-                        "The street exists but has no address point with "
-                        "this number; the nearest numbers are in "
-                        "candidates."
-                        if m.candidates
-                        else "No street of this name has an address "
-                        f"point within {self.ADDRESS_NEAR_SPAN} of this "
-                        "number. Check the street name with "
-                        "get_distinct_values on STREET_NAME (bare name, "
-                        "upper case, no AVE/ST)."
+                still: List[int] = []
+                for i in missed:
+                    p = parsed[i]
+                    m = match_rows(p, by_number, is_loose=True)
+                    if (
+                        m.status == "not_found"
+                        and f"HOUSE_NUMBER = {p.house_number}" in cut_clauses
+                    ):
+                        m.notes.append(
+                            f"More than {self.ADDRESS_ROW_LIMIT:,} address "
+                            f"points have this house number and not all "
+                            f"were read, so a differently spelled street "
+                            f"may have been missed."
+                        )
+                    if m.status == "not_found" and not m.candidates:
+                        m.candidates = close_streets(p, by_number)
+                        if m.candidates:
+                            m.notes.append(
+                                "No street of that name has this number. "
+                                "Streets that do, with similar names, are in "
+                                "candidates."
+                            )
+                        else:
+                            still.append(i)
+                    matches[i] = m
+                if still:
+                    def near_clause(p: Any) -> str:
+                        names = " OR ".join(
+                            [f"STREET_NAME IN ({self._sql_list(p.names)})"]
+                            + [
+                                f"STREET_NAME LIKE '{pattern}'"
+                                for pattern in dict.fromkeys(
+                                    like_pattern(n) for n in p.names[:2]
+                                )
+                                if pattern
+                            ]
+                        )
+                        return (
+                            f"(({names}) AND HOUSE_NUMBER BETWEEN "
+                            f"{max(p.house_number - self.ADDRESS_NEAR_SPAN, 0)}"
+                            f" AND {p.house_number + self.ADDRESS_NEAR_SPAN} "
+                            f"AND (UNIT_ID = '' OR UNIT_ID IS NULL))"
+                        )
+
+                    near = await self._address_fetch(
+                        layer_url, [near_clause(parsed[i]) for i in still]
                     )
+                    for i in still:
+                        m = matches[i]
+                        m.candidates = nearest_numbers(parsed[i], near)
+                        m.notes.append(
+                            "The street exists but has no address point with "
+                            "this number; the nearest numbers are in "
+                            "candidates."
+                            if m.candidates
+                            else "No street of this name has an address "
+                            f"point within {self.ADDRESS_NEAR_SPAN} of this "
+                            "number. Check the street name with "
+                            "get_distinct_values on STREET_NAME (bare name, "
+                            "upper case, no AVE/ST)."
+                        )
+
+            except UpstreamTimeoutError:
+                out_of_time = True
+                for i in missed:
+                    m = matches[i]
+                    if m.status == "not_found" and not m.candidates:
+                        m.notes.append(
+                            "Not fully checked: the call ran out of time "
+                            "before the wider search for this address "
+                            "finished. Repeat it with fewer addresses."
+                        )
 
         problems = {
             "empty": "Empty address.",
@@ -1998,6 +2048,20 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                         f"one address point; see each row's status, note "
                         f"and candidates. Do not report a district for "
                         f"those."
+                    ),
+                }
+            )
+        if out_of_time:
+            caveats.append(
+                {
+                    "code": "search_incomplete",
+                    "count": counts["not_found"],
+                    "message": (
+                        "The call ran out of time while looking for "
+                        "other spellings and nearby numbers for the "
+                        "addresses that did not match exactly. Matched "
+                        "rows are complete; repeat the not_found ones in "
+                        "a smaller batch before treating them as absent."
                     ),
                 }
             )

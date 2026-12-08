@@ -7,6 +7,7 @@ through hand-written WHERE clauses on Addresses_Hosted. The row shapes
 below are the layer's own (checked live the same day).
 """
 
+import re
 from unittest.mock import AsyncMock
 
 import pytest
@@ -280,10 +281,8 @@ def serve(plugin, table):
 
     async def fake(layer_url, where):
         wheres.append(where)
-        if where.startswith("HOUSE_NUMBER IN"):
-            numbers = {
-                int(n) for n in where.split("(")[1].rstrip(")").split(",")
-            }
+        if re.fullmatch(r"HOUSE_NUMBER = \d+( OR HOUSE_NUMBER = \d+)*", where):
+            numbers = {int(n) for n in re.findall(r"\d+", where)}
             rows = [r for r in table if r["HOUSE_NUMBER"] in numbers]
         elif "BETWEEN" in where:
             rows = [r for r in table if not r["UNIT_ID"]]
@@ -592,3 +591,66 @@ class TestWhereLength:
         statuses = [r["status"] for r in result.structured_content["rows"]]
         assert statuses == ["matched", "not_found"]
         assert answer
+
+
+class TestManyMisses:
+    """The second pass asked for every address point with any of 50
+    house numbers in one request (~12,000 rows against a 2,000 limit),
+    re-asked it in halves one after another, and a call that ran out of
+    time lost the addresses it had already matched."""
+
+    @pytest.mark.asyncio
+    async def test_by_number_requests_stay_small(self, plugin):
+        wheres = serve(plugin, [])
+        addresses = [f"{1000 + 2 * i} Nowhere St" for i in range(50)]
+        result = await plugin.execute_tool(
+            "find_address", {"addresses": addresses}
+        )
+        assert result.success, result.error_message
+        by_number = [w for w in wheres if w.startswith("HOUSE_NUMBER = ")
+                     and "STREET_NAME" not in w]
+        assert len(by_number) == 13
+        assert max(w.count("HOUSE_NUMBER") for w in by_number) == 4
+
+    @pytest.mark.asyncio
+    async def test_a_number_cut_at_the_row_limit_says_so(self, plugin):
+        async def fake(layer_url, where):
+            return {
+                "rows": [],
+                "cut": "STREET_NAME" not in where
+                and "HOUSE_NUMBER = 100" in where,
+            }
+
+        plugin._address_rows = fake
+        result = await plugin.execute_tool(
+            "find_address", {"addresses": ["100 Nowhere St", "102 Nowhere St"]}
+        )
+        first, second = result.structured_content["rows"]
+        assert "not all were read" in first["note"]
+        assert "not all were read" not in second["note"]
+
+    @pytest.mark.asyncio
+    async def test_running_out_of_time_keeps_what_matched(self, plugin):
+        from arcgis_hub.plugin import UpstreamTimeoutError
+
+        inner = serve(plugin, [row(632, "6TH", direction="W")])
+        answer = plugin._address_rows
+
+        async def slow(layer_url, where):
+            if "STREET_NAME" not in where:
+                raise UpstreamTimeoutError("budget spent")
+            return await answer(layer_url, where)
+
+        plugin._address_rows = slow
+        result = await plugin.execute_tool(
+            "find_address",
+            {"addresses": ["632 W 6th Ave", "700 Nowhere St"]},
+        )
+        assert result.success, result.error_message
+        s = result.structured_content
+        Draft202012Validator(schema(plugin).output_schema).validate(s)
+        assert [r["status"] for r in s["rows"]] == ["matched", "not_found"]
+        assert s["rows"][0]["community_council"] == "Downtown"
+        assert "ran out of time" in s["rows"][1]["note"]
+        assert "search_incomplete" in [c["code"] for c in s["caveats"]]
+        assert inner

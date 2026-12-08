@@ -1,6 +1,6 @@
 ---
 server_name: "Anchorage GIS MCP"
-server_version: "1.4.1"
+server_version: "1.4.2"
 
 # Largest request body accepted, in bytes (HTTP 413 above it). This is the
 # ONLY body limit below API Gateway's 10 MB: the fleet WAF exempts this
@@ -61,8 +61,10 @@ instructions: |
   3. Run the query or aggregation and state the number plainly, with any
      caveat the tool returned (truncation, coverage, a layer being
      reloaded).
-  A service can hold several layers; the data tools read layer 0 unless
-  you pass layer_index. Heed an other_layers note.
+  A service can hold several layers. get_layer_schema, query_data,
+  get_distinct_values, spatial_query_point and spatial_query_polygon read
+  layer 0 unless you pass layer_index; the other tools read layer 0 only.
+  Heed an other_layers note.
 
   Proximity -- "within / near N miles of":
   - Counting features within a distance of a place is a BUFFER query:
