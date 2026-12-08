@@ -66,6 +66,7 @@ not bulk download; for bulk data, use the ArcGIS services directly.
 | `get_item_details` | Full details for one item: description, tags, owner, dates, extent. |
 | `get_layer_schema` | Field names, types, aliases and coded values for a layer. |
 | `get_distinct_values` | The distinct values in a field, to confirm exact codes before filtering. |
+| `count_by_field` | Records per value of a field (or two, as a cross-tab), with the total, in one call. |
 | `search_layers_by_field` | Finds layers that have a field with a given name. |
 | `query_data` | Records and counts from a layer, with a WHERE filter. |
 | `find_parcel` | Looks up a parcel in any of the four MOA parcel-number formats. |

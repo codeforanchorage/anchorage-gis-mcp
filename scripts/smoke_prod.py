@@ -106,7 +106,7 @@ try:
     tools = [t["name"] for t in r["result"]["tools"]]
     check(
         "tools/list",
-        len(tools) == 17
+        len(tools) == 18
         and "anchorage_gis__footprint_for_parcel" in tools
         and "anchorage_gis__find_address" in tools,
         f"{len(tools)} tools",
@@ -429,6 +429,79 @@ except Exception as e:
     check("aggregation_layer_index: addresses per attendance area",
           False, repr(e))
 
+# 19d. count_by_field: parcels per zoning district in one call, and the
+# largest group agrees with an independent count
+try:
+    r = call_tool("count_by_field", {
+        "item_id": PROPERTY_INFO,
+        "group_by": "Zoning_District",
+        "where": "Grid_Map LIKE 'SW15%'",
+        "limit": 5,
+    })
+    sc = r.get("result", {}).get("structuredContent") or {}
+    top = (sc.get("rows") or [{}])[0]
+    zone = (top.get("values") or {}).get("Zoning_District")
+    r2 = call_tool("query_data", {
+        "item_id": PROPERTY_INFO,
+        "where": f"Grid_Map LIKE 'SW15%' AND Zoning_District='{zone}'",
+        "limit": 1,
+    })
+    independent = (
+        (r2.get("result", {}).get("structuredContent") or {})
+        .get("summary", {}).get("total_count")
+    )
+    ok = (
+        not r.get("result", {}).get("isError")
+        and (sc.get("summary", {}).get("groups") or 0) >= 5
+        and top.get("count") == independent
+    )
+    check("count_by_field: parcels per zone match a direct count", ok,
+          f"{zone}={top.get('count')} direct={independent}"
+          if ok else json.dumps(r)[:300])
+except Exception as e:
+    check("count_by_field: parcels per zone match a direct count",
+          False, repr(e))
+
+# 19e. spatial_query_point with a distance works on a LINE layer, and
+# without one says how to ask
+try:
+    near = call_tool("spatial_query_point", {
+        "item_id": STREETS, "lon": -149.8632, "lat": 61.2176,
+        "distance": 300, "units": "feet", "limit": 50,
+    })
+    bare = call_tool("spatial_query_point", {
+        "item_id": STREETS, "lon": -149.8632, "lat": 61.2176,
+    })
+    nsc = near.get("result", {}).get("structuredContent") or {}
+    ok = (
+        not near.get("result", {}).get("isError")
+        and (nsc.get("summary", {}).get("returned") or 0) >= 1
+        and "within_distance" in [c.get("code") for c in nsc.get("caveats", [])]
+        and bare.get("result", {}).get("isError")
+        and "distance" in text_of(bare)
+    )
+    check("spatial_query_point distance: streets within 300 ft", ok,
+          f"returned={nsc.get('summary', {}).get('returned')}"
+          if ok else json.dumps(near)[:300])
+except Exception as e:
+    check("spatial_query_point distance: streets within 300 ft",
+          False, repr(e))
+
+# 19f. a topic the catalog files under another word finds it
+try:
+    r = call_tool("find_gis_content", {"topic": "landmarks"})
+    sc = r.get("result", {}).get("structuredContent") or {}
+    titles = [i.get("title") for i in sc.get("items", [])]
+    ok = (
+        "topic_synonym" in [c.get("code") for c in sc.get("caveats", [])]
+        and "HistoricSites_Hosted" in titles
+    )
+    check("find_gis_content: 'landmarks' finds the historic sites layer",
+          ok, f"{len(titles)} items" if ok else json.dumps(titles)[:300])
+except Exception as e:
+    check("find_gis_content: 'landmarks' finds the historic sites layer",
+          False, repr(e))
+
 
 # -- modern era (MCP 2026-07-28, stateless, per-request _meta) ------------
 # Everything above rides the legacy initialize handshake. claude.ai and
@@ -532,7 +605,7 @@ try:
     names = [t["name"] for t in res.get("tools", [])]
     ok = (
         status == 200
-        and len(names) == 17
+        and len(names) == 18
         and res.get("resultType") == "complete"
         and res.get("ttlMs") == 300_000
         and res.get("cacheScope") == "public"

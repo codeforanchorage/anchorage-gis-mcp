@@ -1,6 +1,6 @@
 ---
 server_name: "Anchorage GIS MCP"
-server_version: "1.4.3"
+server_version: "1.5.0"
 
 # Largest request body accepted, in bytes (HTTP 413 above it). This is the
 # ONLY body limit below API Gateway's 10 MB: the fleet WAF exempts this
@@ -61,6 +61,9 @@ instructions: |
   3. Run the query or aggregation and state the number plainly, with any
      caveat the tool returned (truncation, coverage, a layer being
      reloaded).
+  Counts per value of a field (parcels per zoning district, streets by
+  owner and maintainer) are ONE count_by_field call, not a count per
+  value.
   A service can hold several layers. get_layer_schema, query_data,
   get_distinct_values, spatial_query_point and spatial_query_polygon read
   layer 0 unless you pass layer_index; the tools that take two layers
@@ -68,6 +71,9 @@ instructions: |
   other_layers note.
 
   Proximity -- "within / near N miles of":
+  - What is within N feet of a POINT (trails, hydrants, roads near an
+    address): spatial_query_point with distance and units, on a layer of
+    any type.
   - Counting features within a distance of a place is a BUFFER query:
     spatial_query_polygon on the layer being counted, with
     filter_item_id=<place layer>, distance=<N>, units='miles' (or feet,
