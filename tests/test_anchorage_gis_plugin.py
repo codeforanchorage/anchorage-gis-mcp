@@ -37,7 +37,7 @@ class TestPluginAttributes:
         plugin = AnchorageGISPlugin(anchorage_config)
         assert plugin.plugin_name == "anchorage_gis"
         assert plugin.plugin_type == PluginType.OPEN_DATA
-        assert plugin.plugin_version == "1.5.1"
+        assert plugin.plugin_version == "1.5.2"
 
 
 # ── Initialization ─────────────────────────────────────────────────────
@@ -856,11 +856,66 @@ class TestFindParcel:
             plugin, "_fetch_layer_meta", new_callable=AsyncMock,
             return_value={"fields": [{"name": "Parcel_Num"}]},
         ):
-            with pytest.raises(ValueError, match="get_layer_schema"):
+            with pytest.raises(ValueError, match="`Parcel_Num`"):
                 await plugin._find_parcel({
                     "item_id": "a" * 32,
                     "parcel_field": "made_up_field",
                     "parcel_id": "001-213-29",
+                })
+
+    @pytest.mark.asyncio
+    async def test_unknown_parcel_field_names_this_layers_fields(
+        self, plugin
+    ):
+        """The message used to list the names common across MOA
+        layers, the refused one among them: "'Parcel_Num' is not a
+        field ... common names: `Parcel_Num`, ..."."""
+        fields = [
+            {"name": n}
+            for n in (
+                "OBJECTID",
+                "GIS_ParcelNum8",
+                "Parcel_ID",
+                "Parcel_Address",
+                "Parcel_ID_URL",
+                "Parcel_ID_Count",
+            )
+        ]
+        with patch.object(
+            plugin, "_resolve_layer_url", new_callable=AsyncMock,
+            return_value="https://example.com/Layer/0",
+        ), patch.object(
+            plugin, "_fetch_layer_meta", new_callable=AsyncMock,
+            return_value={"fields": fields},
+        ):
+            with pytest.raises(ValueError) as err:
+                await plugin._find_parcel({
+                    "item_id": "a" * 32,
+                    "parcel_field": "Parcel_Num",
+                    "parcel_id": "00612238000",
+                })
+        message = str(err.value)
+        assert "`Parcel_ID`, `GIS_ParcelNum8`." in message
+        assert message.count("Parcel_Num") == 1
+        for other in ("Parcel_Address", "Parcel_ID_URL", "Parcel_ID_Count"):
+            assert other not in message
+
+    @pytest.mark.asyncio
+    async def test_unknown_parcel_field_on_a_layer_without_one(
+        self, plugin
+    ):
+        with patch.object(
+            plugin, "_resolve_layer_url", new_callable=AsyncMock,
+            return_value="https://example.com/Layer/0",
+        ), patch.object(
+            plugin, "_fetch_layer_meta", new_callable=AsyncMock,
+            return_value={"fields": [{"name": "Name"}]},
+        ):
+            with pytest.raises(ValueError, match="get_layer_schema"):
+                await plugin._find_parcel({
+                    "item_id": "a" * 32,
+                    "parcel_field": "Parcel_Num",
+                    "parcel_id": "00612238000",
                 })
 
 

@@ -58,7 +58,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.5.1"
+    plugin_version = "1.5.2"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -342,6 +342,36 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         if literal and AnchorageGISPlugin._PARCEL_ALONE_RE.fullmatch(literal):
             variants.add(literal)
         return sorted(variants)
+    # Field names MOA layers use for a parcel number, most useful
+    # first. `Name` holds one on TaxParcels and something else on most
+    # layers, so it is offered only together with another of these.
+    _PARCEL_FIELD_NAMES = (
+        "Parcel_ID",
+        "Parcel_Num",
+        "GIS_ParcelNum11",
+        "GIS_ParcelNum8",
+        "GIS_ParcelNum11Formatted",
+        "GIS_ParcelNum8Formatted",
+    )
+
+    @classmethod
+    def _parcel_fields_on_layer(cls, field_names: Any) -> List[str]:
+        """The fields of a layer that hold a parcel number: the known
+        MOA names first, then any other name containing 'parcel'
+        (address, URL and count fields left out)."""
+        names = [n for n in field_names if isinstance(n, str)]
+        known = [n for n in cls._PARCEL_FIELD_NAMES if n in names]
+        others = sorted(
+            n
+            for n in names
+            if "parcel" in n.lower()
+            and n not in known
+            and not re.search(
+                r"address|url|link|count", n, re.IGNORECASE
+            )
+        )
+        return known + others
+
     async def _find_parcel(
         self, args: Dict[str, Any]
     ) -> Tuple[str, Dict[str, Any]]:
@@ -375,14 +405,27 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         )
         field_names = {f.get("name") for f in meta.get("fields", [])}
         if parcel_field not in field_names:
+            # Name the parcel fields THIS layer has. The message used
+            # to list the names common across MOA layers, which could
+            # include the one just refused ("'Parcel_Num' is not a
+            # field ... common names: `Parcel_Num`, ...").
+            here = self._parcel_fields_on_layer(field_names)
+            if here:
+                hint = (
+                    "Parcel-number fields on this layer: "
+                    + ", ".join(f"`{n}`" for n in here)
+                    + "."
+                )
+            else:
+                hint = (
+                    "No field on this layer is named like a parcel "
+                    f"number. Call `get_layer_schema(item_id="
+                    f"'{item_id}')` to see its fields; it may not "
+                    "hold parcel numbers at all."
+                )
             raise ToolInputError(
                 f"parcel_field {parcel_field!r} is not a field on "
-                f"this layer. Call `get_layer_schema(item_id="
-                f"'{item_id}', keyword='parcel')` to find the right "
-                f"field name. Common MOA parcel field names: "
-                f"`Parcel_Num`, `Name`, `Parcel_ID`, `GIS_ParcelNum8`, "
-                f"`GIS_ParcelNum11`, `GIS_ParcelNum8Formatted`, "
-                f"`GIS_ParcelNum11Formatted`."
+                f"this layer (names are case-sensitive). {hint}"
             )
 
         variants = self._normalize_parcel_variants(parcel_id)
