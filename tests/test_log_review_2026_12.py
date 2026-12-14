@@ -30,6 +30,8 @@ C_ST_ODD = {
         "Street_Label": "C St",
         "STREET_NAME": "C",
         "Street_Prefix_Direction_Abbv": "",
+        "Street_Suffix_Abbv": "St",
+        "COMMUNITY": "Anchorage",
         "LEFT_ADDRESS_NUM_FROM": 10401,
         "LEFT_ADDRESS_NUM_TO": 10599,
         "RIGHT_ADDRESS_NUM_FROM": None,
@@ -44,6 +46,8 @@ C_ST_EVEN = {
         "Street_Label": "C St",
         "STREET_NAME": "C",
         "Street_Prefix_Direction_Abbv": "",
+        "Street_Suffix_Abbv": "St",
+        "COMMUNITY": "Anchorage",
         "LEFT_ADDRESS_NUM_FROM": None,
         "LEFT_ADDRESS_NUM_TO": None,
         "RIGHT_ADDRESS_NUM_FROM": 10400,
@@ -181,6 +185,7 @@ class TestStreetRangeFallback:
                 "Street_Label": "W 6th Ave",
                 "STREET_NAME": "6TH",
                 "Street_Prefix_Direction_Abbv": "W",
+                "Street_Suffix_Abbv": "Ave",
                 "RIGHT_ADDRESS_NUM_FROM": 4000,
                 "RIGHT_ADDRESS_NUM_TO": 4098,
             },
@@ -258,3 +263,200 @@ class TestAnchorageSynonyms:
     )
     def test_alternatives(self, topic, expected):
         assert AnchorageGISPlugin._topic_alternatives(topic) == expected
+
+
+# ── Found reviewing the above the same day ────────────────────────────
+
+
+def _segment(label, name, suffix, direction="", lo=9911, hi=10021,
+             community="Anchorage"):
+    return {
+        "attributes": {
+            "Street_Label": label,
+            "STREET_NAME": name,
+            "Street_Prefix_Direction_Abbv": direction,
+            "Street_Suffix_Abbv": suffix,
+            "COMMUNITY": community,
+            "LEFT_ADDRESS_NUM_FROM": lo,
+            "LEFT_ADDRESS_NUM_TO": hi,
+            "RIGHT_ADDRESS_NUM_FROM": None,
+            "RIGHT_ADDRESS_NUM_TO": None,
+        },
+        "geometry": {"paths": [[[-149.7, 61.10], [-149.7, 61.11]]]},
+    }
+
+
+class TestStreetRangeNeverGuessesTheStreet:
+    async def _points(self, plugin, features, address):
+        plugin._request_json_with_retry = AsyncMock(
+            return_value={"features": features}
+        )
+        return await plugin._street_range_points({0: parse_address(address)})
+
+    @pytest.mark.asyncio
+    async def test_a_different_street_type_is_a_different_street(self, plugin):
+        road = _segment("Birch Rd", "BIRCH", "Rd")
+        assert await self._points(plugin, [road], "10001 Birch Ln") == {}
+        found = await self._points(plugin, [road], "10001 Birch Rd")
+        assert found[0]["street"] == "Birch Rd"
+
+    @pytest.mark.asyncio
+    async def test_two_streets_that_fit_are_ambiguous(self, plugin):
+        # The street layer stores the name in mixed case.
+        east = _segment("E Harvard Ave", "Harvard", "Ave", "E", 200, 298)
+        west = _segment("W Harvard Ave", "Harvard", "Ave", "W", 200, 298)
+        for order in ([east, west], [west, east]):
+            found = await self._points(plugin, order, "220 Harvard Ave")
+            assert found == {
+                0: {"ambiguous": ["220 E Harvard Ave (Anchorage)",
+                                  "220 W Harvard Ave (Anchorage)"]}
+            }
+        found = await self._points(plugin, [east, west], "220 W Harvard Ave")
+        assert found[0]["street"] == "W Harvard Ave"
+
+    @pytest.mark.asyncio
+    async def test_a_direction_given_must_be_the_segments(self, plugin):
+        plain = _segment("Bliss St", "BLISS", "St", "", 400, 498)
+        assert await self._points(plugin, [plain], "420 N Bliss St") == {}
+        assert 0 in await self._points(plugin, [plain], "420 Bliss St")
+
+    @pytest.mark.asyncio
+    async def test_the_same_street_in_two_communities(self, plugin):
+        here = _segment("Birch Rd", "BIRCH", "Rd")
+        there = _segment("Birch Rd", "BIRCH", "Rd", community="Eagle River")
+        found = await self._points(plugin, [here, there], "10001 Birch Rd")
+        assert found[0]["ambiguous"] == [
+            "10001 Birch Rd (Anchorage)", "10001 Birch Rd (Eagle River)",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_house_number_zero_is_not_placed(self, plugin):
+        zero = _segment("C St", "C", "St", "", 0, 0)
+        plugin._request_json_with_retry = AsyncMock(
+            return_value={"features": [zero]}
+        )
+        assert await plugin._street_range_points(
+            {0: parse_address("0 C St")}
+        ) == {}
+        plugin._request_json_with_retry.assert_not_awaited()
+
+    def _no_address_points(self, plugin, by_number=()):
+        async def rows(layer_url, where):
+            if where.startswith("HOUSE_NUMBER = "):
+                return {"rows": list(by_number), "cut": False}
+            return {"rows": [], "cut": False}
+
+        plugin._address_rows = rows
+
+    @pytest.mark.asyncio
+    async def test_similar_street_names_do_not_end_the_search(self, plugin):
+        # 36TH is "similar" to 26TH and 136TH; that used to stop here.
+        def row(name):
+            return {
+                "FULL_ADDRESS": f"1500 W {name} Ave", "HOUSE_NUMBER": 1500,
+                "PREFIX_DIRECTIONAL": "W", "STREET_NAME": name,
+                "STREET_TYPE": "AVE", "SUFFIX_DIRECTIONAL": "",
+                "UNIT_TYPE": "", "UNIT_ID": "", "STATUS": "A",
+            }
+
+        self._no_address_points(plugin, [row("26TH"), row("136TH")])
+        plugin._request_json_with_retry = AsyncMock(
+            return_value={"features": [
+                _segment("W 36th Ave", "36TH", "Ave", "W", 1500, 1598)
+            ]}
+        )
+        result = await plugin.execute_tool(
+            "find_address", {"addresses": ["1500 W 36th Ave"]}
+        )
+        (found,) = result.structured_content["rows"]
+        assert found["approximate"]["street"] == "W 36th Ave"
+        assert found["candidates"]
+        assert "Other possibilities are in candidates" in found["note"]
+
+    @pytest.mark.asyncio
+    async def test_an_ambiguous_number_is_said_not_placed(self, plugin):
+        self._no_address_points(plugin)
+        plugin._request_json_with_retry = AsyncMock(
+            return_value={"features": [
+                _segment("E Harvard Ave", "HARVARD", "Ave", "E", 200, 298),
+                _segment("W Harvard Ave", "HARVARD", "Ave", "W", 200, 298),
+            ]}
+        )
+        result = await plugin.execute_tool(
+            "find_address", {"addresses": ["220 Harvard Ave"]}
+        )
+        (found,) = result.structured_content["rows"]
+        assert "approximate" not in found
+        assert "more than one street (220 E Harvard Ave" in found["note"]
+
+    @pytest.mark.asyncio
+    async def test_a_time_out_in_the_street_look_keeps_the_finished_answer(
+        self, plugin
+    ):
+        from arcgis_hub.plugin import UpstreamTimeoutError
+
+        self._no_address_points(plugin)
+        plugin._request_json_with_retry = AsyncMock(
+            side_effect=UpstreamTimeoutError("slow")
+        )
+        result = await plugin.execute_tool(
+            "find_address", {"addresses": ["10500 C Street"]}
+        )
+        assert result.success
+        s = result.structured_content
+        (found,) = s["rows"]
+        assert "No street of this name has an address point" in found["note"]
+        assert "search_incomplete" not in [c["code"] for c in s["caveats"]]
+
+
+class TestPointOnRangeGaps:
+    def test_no_point_lands_between_two_parts(self):
+        parts = [[[0, 0], [0, 1]], [[5, 5], [5, 6]]]
+        assert point_on_range(parts, 0, 100, 50) == (0.0, 1.0)
+        lon, lat = point_on_range(parts, 0, 100, 75)
+        assert (lon, lat) == (5.0, 5.5)
+
+
+class TestFootprintIdWithLeadingZerosDropped:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("asked", ["0908111000", "908111000"])
+    async def test_nine_and_ten_digits_name_one_record(self, plugin, asked):
+        def feature(parcel_id, lot):
+            return {
+                "attributes": {
+                    "Parcel_ID": parcel_id,
+                    "GIS_ParcelNum11": "00908111000",
+                    "Parcel_Address": "3600 DENALI ST",
+                    "Land_Use": "Library",
+                    "Lot_Size": lot,
+                    "Zoning_District": "PLI",
+                    "Total_Living_Units": 0,
+                    "Condo_Unit_Number": None,
+                },
+                "geometry": {
+                    "rings": [[[0, 0], [0, 20], [20, 20], [20, 0], [0, 0]]]
+                },
+            }
+
+        plugin._request_json_with_retry = AsyncMock(
+            return_value={
+                "features": [
+                    feature("00908111001", None),
+                    feature("00908111000", 4306),
+                ]
+            }
+        )
+        plugin._paged_geojson_fetch = AsyncMock(return_value=[])
+        text, structured = await plugin._footprint_for_parcel(
+            {"parcel_id": asked}
+        )
+        assert "matched 2 parcel records" not in text
+        assert structured["result"]["parcel_id"] == "00908111000"
+
+
+class TestParcelFieldHint:
+    def test_fields_named_like_a_parcel_number(self):
+        f = AnchorageGISPlugin._parcel_fields_on_layer
+        assert f(["Parcel_Account", "Parcel_ID_Count", "Name"]) == [
+            "Parcel_Account"
+        ]

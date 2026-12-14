@@ -59,7 +59,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.6.0"
+    plugin_version = "1.6.1"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -403,7 +403,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             if "parcel" in n.lower()
             and n not in known
             and not re.search(
-                r"address|url|link|count", n, re.IGNORECASE
+                r"address|url|link|_count$", n, re.IGNORECASE
             )
         )
         return known + others
@@ -455,9 +455,16 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             else:
                 hint = (
                     "No field on this layer is named like a parcel "
-                    f"number. Call `get_layer_schema(item_id="
-                    f"'{item_id}')` to see its fields; it may not "
-                    "hold parcel numbers at all."
+                    "number"
+                    + (
+                        " (a few MOA layers keep it in `Name`, which "
+                        "this layer has)"
+                        if "Name" in field_names
+                        else ""
+                    )
+                    + f". Call `get_layer_schema(item_id='{item_id}')` "
+                    "to see its fields; it may not hold parcel numbers "
+                    "at all."
                 )
             raise ToolInputError(
                 f"parcel_field {parcel_field!r} is not a field on "
@@ -1279,12 +1286,16 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         # asked for. The ambiguity message then listed that parcel as
         # a candidate and told the caller to re-call with it -- which
         # gave the same message again (00908111000, Loussac Library).
+        # (9 or 10 digits are the same number with leading zeros
+        # dropped, which _parcel_base_and_sub restores.)
         digits = self._parcel_digits(parcel_id) or ""
-        if len(digits) == 11:
+        if len(digits) >= 9:
+            base8, sub3 = self._parcel_base_and_sub(parcel_id)
             exact = [
                 f
                 for f in features
-                if (f.get("attributes") or {}).get("Parcel_ID") == digits
+                if (f.get("attributes") or {}).get("Parcel_ID")
+                == base8 + sub3
             ]
             if exact:
                 features = exact
@@ -1942,6 +1953,8 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         "Street_Label",
         "STREET_NAME",
         "Street_Prefix_Direction_Abbv",
+        "Street_Suffix_Abbv",
+        "COMMUNITY",
         "LEFT_ADDRESS_NUM_FROM",
         "LEFT_ADDRESS_NUM_TO",
         "RIGHT_ADDRESS_NUM_FROM",
@@ -1953,8 +1966,21 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     ) -> Dict[int, Dict[str, Any]]:
         """For each parsed address, the point on the street centreline
         where a segment's address range holds its house number:
-        ``{index: {"lon", "lat", "street", "range"}}``. Best-effort: an
-        address no range holds, or a failed request, is left out."""
+        ``{index: {"lon", "lat", "street", "range"}}``.
+
+        A segment counts only when it agrees with a reading of the
+        address in name AND in whatever direction and street type the
+        address gives: Birch Ln is not Birch Rd, N Bliss St is not
+        Bliss St. When the segments that fit belong to more than one
+        street (E and W Harvard Ave for "220 Harvard Ave", or the same
+        street name in two communities) the entry is
+        ``{"ambiguous": [labels]}`` instead of a point.
+
+        Best-effort: an address no range holds, or a failed request, is
+        left out."""
+        wanted = {
+            i: p for i, p in wanted.items() if (p.house_number or 0) > 0
+        }
         if not wanted:
             return {}
 
@@ -2003,20 +2029,37 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             )
             return {}
 
+        def text(value: Any) -> str:
+            return str(value or "").strip().upper()
+
+        def fits(p: Any, a: Dict[str, Any]) -> bool:
+            # The street layer stores names in mixed case ("Harvard")
+            # and matches them without regard to case; the address
+            # layer, and so a reading, is upper case.
+            name = text(a.get("STREET_NAME"))
+            direction = text(a.get("Street_Prefix_Direction_Abbv"))
+            street_type = text(a.get("Street_Suffix_Abbv"))
+            return any(
+                r.name.upper() == name
+                and (not r.direction or r.direction.upper() == direction)
+                and (
+                    not r.street_type
+                    or r.street_type.upper() == street_type
+                )
+                for r in p.readings
+            )
+
         found: Dict[int, Dict[str, Any]] = {}
         for i, p in wanted.items():
             n = p.house_number
-            directions = {r.direction for r in p.readings if r.direction}
-            best: Optional[Tuple[int, Dict[str, Any]]] = None
+            # {(street label, community): (rank, point record)}
+            streets: Dict[Tuple[str, str], Tuple[int, Dict[str, Any]]] = {}
             for f in features:
                 a = f.get("attributes") or {}
-                if a.get("STREET_NAME") not in p.names:
+                if not fits(p, a):
                     continue
-                stored = str(
-                    a.get("Street_Prefix_Direction_Abbv") or ""
-                ).strip().upper()
-                if directions and stored and stored not in directions:
-                    continue
+                label = str(a.get("Street_Label") or a.get("STREET_NAME"))
+                key = (label, text(a.get("COMMUNITY")))
                 paths = (f.get("geometry") or {}).get("paths")
                 for side in ("LEFT_ADDRESS_NUM", "RIGHT_ADDRESS_NUM"):
                     first = a.get(f"{side}_FROM")
@@ -2027,24 +2070,29 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                     # Odd and even numbers are on opposite sides: the
                     # side whose range has this number's parity wins.
                     rank = 0 if int(first) % 2 == n % 2 else 1
-                    if best is None or rank < best[0]:
-                        best = (
+                    if key not in streets or rank < streets[key][0]:
+                        streets[key] = (
                             rank,
                             {
                                 "lon": round(point[0], 6),
                                 "lat": round(point[1], 6),
-                                "street": str(
-                                    a.get("Street_Label")
-                                    or a.get("STREET_NAME")
-                                ),
+                                "street": label,
                                 "range": (
                                     f"{int(min(first, last))}-"
                                     f"{int(max(first, last))}"
                                 ),
                             },
                         )
-            if best is not None:
-                found[i] = best[1]
+            if len(streets) == 1:
+                found[i] = next(iter(streets.values()))[1]
+            elif streets:
+                found[i] = {
+                    "ambiguous": sorted(
+                        f"{n} {label}"
+                        + (f" ({community.title()})" if community else "")
+                        for label, community in streets
+                    )
+                }
         return found
 
     def _address_record(
@@ -2189,40 +2237,71 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                         layer_url, [near_clause(parsed[i]) for i in still]
                     )
                     for i in still:
+                        # `near` holds the rows for every address of the
+                        # batch: keep those near THIS number, or another
+                        # address on the same street lends its
+                        # neighbours ("241 N C St" for 10500 C St).
+                        number = parsed[i].house_number or 0
                         matches[i].candidates = nearest_numbers(
-                            parsed[i], near
+                            parsed[i],
+                            [
+                                r
+                                for r in near
+                                if isinstance(r.get("HOUSE_NUMBER"), int)
+                                and abs(r["HOUSE_NUMBER"] - number)
+                                <= self.ADDRESS_NEAR_SPAN
+                            ],
                         )
-                    # A number with no address point near it is often a
-                    # vacant block. The street layer's address ranges
-                    # still say where along the street it falls.
-                    approximate.update(
-                        await self._street_range_points(
-                            {i: parsed[i] for i in still}
-                        )
+
+                # A number with no address point is often a vacant
+                # block. The street layer's address ranges still say
+                # where along the street it falls -- for every address
+                # still not found, including one that was offered
+                # similar street names above (36TH is "similar" to 26TH
+                # and 136TH, which used to end the search there).
+                unplaced = [
+                    i for i in missed if matches[i].status == "not_found"
+                ]
+                placed: Dict[int, Dict[str, Any]] = {}
+                try:
+                    placed = await self._street_range_points(
+                        {i: parsed[i] for i in unplaced}
                     )
-                    for i in still:
-                        m = matches[i]
-                        if i in approximate:
-                            a = approximate[i]
-                            m.notes.append(
-                                "No address point has this number, but "
-                                f"the address range of {a['street']} "
-                                f"({a['range']}) holds it: `approximate` "
-                                "is a point on the street centreline "
-                                "there. Use it for what is NEAR the "
-                                "place (spatial_query_point with a "
-                                "distance). It is not a property, so "
-                                "it has no parcel, and a boundary that "
-                                "follows the street may fall on either "
-                                "side of it."
-                                + (
-                                    " The nearest numbers that do have "
-                                    "address points are in candidates."
-                                    if m.candidates
-                                    else ""
-                                )
+                except UpstreamTimeoutError:
+                    # The address-point search above is finished; only
+                    # this extra look ran out of time.
+                    placed = {}
+                for i in unplaced:
+                    m = matches[i]
+                    spot = placed.get(i)
+                    if spot and "ambiguous" in spot:
+                        m.notes.append(
+                            "No address point has this number. The "
+                            "street layer has it on more than one "
+                            "street (" + "; ".join(spot["ambiguous"])
+                            + "): give the direction (E/W/N/S) and "
+                            "street type to say which."
+                        )
+                    elif spot:
+                        approximate[i] = spot
+                        m.notes.append(
+                            "No address point has this number, but "
+                            f"the address range of {spot['street']} "
+                            f"({spot['range']}) holds it: `approximate` "
+                            "is a point on the street centreline "
+                            "there. Use it for what is NEAR the "
+                            "place (spatial_query_point with a "
+                            "distance). It is not a property, so "
+                            "it has no parcel, and a boundary that "
+                            "follows the street may fall on either "
+                            "side of it."
+                            + (
+                                " Other possibilities are in candidates."
+                                if m.candidates
+                                else ""
                             )
-                            continue
+                        )
+                    elif i in still:
                         m.notes.append(
                             "The street exists but has no address point with "
                             "this number; the nearest numbers are in "

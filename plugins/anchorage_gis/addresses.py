@@ -461,30 +461,35 @@ def point_on_range(
     if not min(first, last) <= number <= max(first, last):
         return None
     points: List[Tuple[float, float]] = []
+    # The pieces of the line, part by part: a line in several parts has
+    # gaps between them, and no number belongs in a gap.
+    pieces: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
     for path in paths or []:
+        part: List[Tuple[float, float]] = []
         for pos in path or []:
             try:
-                points.append((float(pos[0]), float(pos[1])))
+                part.append((float(pos[0]), float(pos[1])))
             except (TypeError, ValueError, IndexError):
                 return None
+        points.extend(part)
+        pieces.extend(zip(part, part[1:]))
     if not points:
         return None
-    if len(points) == 1 or first == last:
+    if not pieces or first == last:
         return points[len(points) // 2] if first == last else points[0]
     share = (number - first) / (last - first)
     # Lengths on a local grid: a degree of longitude is shorter than a
     # degree of latitude by cos(latitude).
     squeeze = math.cos(math.radians(points[0][1]))
     lengths = [
-        math.hypot((b[0] - a[0]) * squeeze, b[1] - a[1])
-        for a, b in zip(points, points[1:])
+        math.hypot((b[0] - a[0]) * squeeze, b[1] - a[1]) for a, b in pieces
     ]
     total = sum(lengths)
     if total == 0:
         return points[0]
     target = share * total
-    for (a, b), length in zip(zip(points, points[1:]), lengths):
-        if target <= length or (a, b) == (points[-2], points[-1]):
+    for index, ((a, b), length) in enumerate(zip(pieces, lengths)):
+        if target <= length or index == len(pieces) - 1:
             t = 0.0 if length == 0 else min(max(target / length, 0.0), 1.0)
             return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
         target -= length
