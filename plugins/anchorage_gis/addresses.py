@@ -16,6 +16,7 @@ every reading that could be right and the match decides between them.
 """
 
 import difflib
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -439,3 +440,52 @@ def nearest_numbers(
             seen.setdefault((n, _street_key(r)), None)
     ranked = sorted(seen, key=lambda item: (abs(item[0] - number), item[0]))
     return [street_label(key, n) for n, key in ranked[:limit]]
+
+
+def point_on_range(
+    paths: Any, first: Any, last: Any, number: int
+) -> Optional[Tuple[float, float]]:
+    """Where ``number`` falls along a street segment whose address
+    range runs from ``first`` (start of the line) to ``last`` (end).
+
+    ``paths`` is the segment's Esri polyline in lon/lat. Returns
+    (lon, lat), or None when the range does not hold the number or the
+    line cannot be read. A range may run downwards (first > last).
+    """
+    if not isinstance(first, (int, float)) or not isinstance(
+        last, (int, float)
+    ):
+        return None
+    if isinstance(first, bool) or isinstance(last, bool):
+        return None
+    if not min(first, last) <= number <= max(first, last):
+        return None
+    points: List[Tuple[float, float]] = []
+    for path in paths or []:
+        for pos in path or []:
+            try:
+                points.append((float(pos[0]), float(pos[1])))
+            except (TypeError, ValueError, IndexError):
+                return None
+    if not points:
+        return None
+    if len(points) == 1 or first == last:
+        return points[len(points) // 2] if first == last else points[0]
+    share = (number - first) / (last - first)
+    # Lengths on a local grid: a degree of longitude is shorter than a
+    # degree of latitude by cos(latitude).
+    squeeze = math.cos(math.radians(points[0][1]))
+    lengths = [
+        math.hypot((b[0] - a[0]) * squeeze, b[1] - a[1])
+        for a, b in zip(points, points[1:])
+    ]
+    total = sum(lengths)
+    if total == 0:
+        return points[0]
+    target = share * total
+    for (a, b), length in zip(zip(points, points[1:]), lengths):
+        if target <= length or (a, b) == (points[-2], points[-1]):
+            t = 0.0 if length == 0 else min(max(target / length, 0.0), 1.0)
+            return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+        target -= length
+    return points[-1]

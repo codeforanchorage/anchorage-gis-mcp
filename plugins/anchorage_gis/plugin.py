@@ -32,6 +32,7 @@ from arcgis_hub.plugin import (  # noqa: F401  (re-exported for tests)
 from arcgis_hub.where_validator import OutFieldsValidator, WhereValidator
 from core.interfaces import ToolDefinition, ToolInputError
 from plugins.anchorage_gis.addresses import (
+    point_on_range,
     close_streets,
     like_pattern,
     match_rows,
@@ -58,7 +59,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.5.2"
+    plugin_version = "1.6.0"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -220,10 +221,45 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         "silently drops those properties. Use `GIS_Category IN "
         "('Parcel','Economic')` to leave out the stacked leases."
     )
+
+    # On a result of a few records (one parcel looked up, a point
+    # lookup) the six traps above are about counting and summing, which
+    # the caller is not doing; the full list was ~1,900 characters in
+    # front of every such answer.
+    ASSESSOR_TRAP_BRIEF = (
+        "**Assessor data note (PropertyInformation_Hosted):** counts "
+        "and sums on this layer have known traps (living-unit totals, "
+        "apartments classed Commercial, two spellings of some zoning "
+        "districts, ~1,070 rows with an empty Parcel_ID, lease rows "
+        "stacked on land). They are listed in full with any result of "
+        "more than 5 matching records, e.g. `query_data(item_id, "
+        "limit=1)`: read them before counting or totalling."
+    )
+
     def _query_result_banner(self, item_id: str) -> Optional[str]:
         if item_id == self.PROPERTY_INFO_ITEM_ID:
             return self.ASSESSOR_TRAP_BANNER
         return None
+
+    def _query_result_banner_brief(self, item_id: str) -> Optional[str]:
+        if item_id == self.PROPERTY_INFO_ITEM_ID:
+            return self.ASSESSOR_TRAP_BRIEF
+        return None
+
+    # Words Anchorage users search by that the catalog files under
+    # another word (from a week of logs, December 2026).
+    TOPIC_SYNONYMS = {
+        **ArcGISHubPlugin.TOPIC_SYNONYMS,
+        "right of way": ("easements",),
+        "rights of way": ("easements",),
+        "row": ("easements",),
+        "culvert": ("storm drain",),
+        "culverts": ("storm drain",),
+        "plat": ("subdivisions",),
+        "plats": ("subdivisions",),
+        "centerline": ("streets",),
+        "centerlines": ("streets",),
+    }
 
     # ── Parcel tools ─────────────────────────────────────────────────────
 
@@ -1777,12 +1813,13 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     # districts and parcel number, so one call answers all of it.
 
     ADDRESS_MAX = 50
-    # Clauses per upstream request, at most. WhereValidator caps a
-    # WHERE clause at 2,000 characters and a clause runs from ~60 to
-    # ~300 (the nearest-number one), so _address_fetch also packs them
-    # by length.
+    # Clauses per upstream request, at most. A clause runs from ~60 to
+    # ~300 characters (the nearest-number one), so _address_fetch also
+    # packs them by length.
     ADDRESS_CHUNK = 10
-    ADDRESS_WHERE_MAX = WhereValidator.MAX_LENGTH - 100
+    # Its own figure, not WhereValidator's limit: these requests were
+    # sized and timed at 1,900 characters.
+    ADDRESS_WHERE_MAX = 1900
     # House numbers per request in the second pass, which reads every
     # address point with a number. One number has ~250 points (1,215
     # for five, measured 2026-12-07), so four stay under the row limit;
@@ -1901,6 +1938,115 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             rows.extend(part)
         return rows
 
+    STREET_RANGE_FIELDS = (
+        "Street_Label",
+        "STREET_NAME",
+        "Street_Prefix_Direction_Abbv",
+        "LEFT_ADDRESS_NUM_FROM",
+        "LEFT_ADDRESS_NUM_TO",
+        "RIGHT_ADDRESS_NUM_FROM",
+        "RIGHT_ADDRESS_NUM_TO",
+    )
+
+    async def _street_range_points(
+        self, wanted: Dict[int, Any]
+    ) -> Dict[int, Dict[str, Any]]:
+        """For each parsed address, the point on the street centreline
+        where a segment's address range holds its house number:
+        ``{index: {"lon", "lat", "street", "range"}}``. Best-effort: an
+        address no range holds, or a failed request, is left out."""
+        if not wanted:
+            return {}
+
+        def clause(p: Any) -> str:
+            n = p.house_number
+            sides = " OR ".join(
+                f"({side}_FROM <= {n} AND {side}_TO >= {n}) OR "
+                f"({side}_FROM >= {n} AND {side}_TO <= {n})"
+                for side in ("LEFT_ADDRESS_NUM", "RIGHT_ADDRESS_NUM")
+            )
+            return (
+                f"(STREET_NAME IN ({self._sql_list(p.names)}) "
+                f"AND ({sides}))"
+            )
+
+        clauses = list(dict.fromkeys(clause(p) for p in wanted.values()))
+        try:
+            self._check_budget()
+            layer_url = await self._resolve_layer_url(
+                self.plugin_config.streets_item_id
+            )
+            features: List[Dict[str, Any]] = []
+            # A handful of clauses per request keeps each WHERE short.
+            for start in range(0, len(clauses), 6):
+                data = await self._request_json_with_retry(
+                    f"{layer_url}/query",
+                    method="post",
+                    data={
+                        "f": "json",
+                        "where": WhereValidator.validate(
+                            " OR ".join(clauses[start : start + 6])
+                        ),
+                        "outFields": ",".join(self.STREET_RANGE_FIELDS),
+                        "returnGeometry": "true",
+                        "outSR": "4326",
+                        "resultRecordCount": "1000",
+                    },
+                )
+                features.extend(data.get("features") or [])
+        except UpstreamTimeoutError:
+            raise
+        except Exception as exc:
+            logger.info(
+                "find_address street-range lookup failed: %s",
+                type(exc).__name__,
+            )
+            return {}
+
+        found: Dict[int, Dict[str, Any]] = {}
+        for i, p in wanted.items():
+            n = p.house_number
+            directions = {r.direction for r in p.readings if r.direction}
+            best: Optional[Tuple[int, Dict[str, Any]]] = None
+            for f in features:
+                a = f.get("attributes") or {}
+                if a.get("STREET_NAME") not in p.names:
+                    continue
+                stored = str(
+                    a.get("Street_Prefix_Direction_Abbv") or ""
+                ).strip().upper()
+                if directions and stored and stored not in directions:
+                    continue
+                paths = (f.get("geometry") or {}).get("paths")
+                for side in ("LEFT_ADDRESS_NUM", "RIGHT_ADDRESS_NUM"):
+                    first = a.get(f"{side}_FROM")
+                    last = a.get(f"{side}_TO")
+                    point = point_on_range(paths, first, last, n)
+                    if point is None:
+                        continue
+                    # Odd and even numbers are on opposite sides: the
+                    # side whose range has this number's parity wins.
+                    rank = 0 if int(first) % 2 == n % 2 else 1
+                    if best is None or rank < best[0]:
+                        best = (
+                            rank,
+                            {
+                                "lon": round(point[0], 6),
+                                "lat": round(point[1], 6),
+                                "street": str(
+                                    a.get("Street_Label")
+                                    or a.get("STREET_NAME")
+                                ),
+                                "range": (
+                                    f"{int(min(first, last))}-"
+                                    f"{int(max(first, last))}"
+                                ),
+                            },
+                        )
+            if best is not None:
+                found[i] = best[1]
+        return found
+
     def _address_record(
         self, raw: str, match: Any, parsed: Any
     ) -> Dict[str, Any]:
@@ -1983,6 +2129,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         missed = [i for i, m in matches.items() if m.status == "not_found"]
         cut_clauses: List[str] = []
         out_of_time = False
+        approximate: Dict[int, Dict[str, Any]] = {}
         if missed:
             # The exact matches above are the answer for most addresses;
             # running out of time here must not throw them away.
@@ -2042,8 +2189,40 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                         layer_url, [near_clause(parsed[i]) for i in still]
                     )
                     for i in still:
+                        matches[i].candidates = nearest_numbers(
+                            parsed[i], near
+                        )
+                    # A number with no address point near it is often a
+                    # vacant block. The street layer's address ranges
+                    # still say where along the street it falls.
+                    approximate.update(
+                        await self._street_range_points(
+                            {i: parsed[i] for i in still}
+                        )
+                    )
+                    for i in still:
                         m = matches[i]
-                        m.candidates = nearest_numbers(parsed[i], near)
+                        if i in approximate:
+                            a = approximate[i]
+                            m.notes.append(
+                                "No address point has this number, but "
+                                f"the address range of {a['street']} "
+                                f"({a['range']}) holds it: `approximate` "
+                                "is a point on the street centreline "
+                                "there. Use it for what is NEAR the "
+                                "place (spatial_query_point with a "
+                                "distance). It is not a property, so "
+                                "it has no parcel, and a boundary that "
+                                "follows the street may fall on either "
+                                "side of it."
+                                + (
+                                    " The nearest numbers that do have "
+                                    "address points are in candidates."
+                                    if m.candidates
+                                    else ""
+                                )
+                            )
+                            continue
                         m.notes.append(
                             "The street exists but has no address point with "
                             "this number; the nearest numbers are in "
@@ -2051,7 +2230,8 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                             if m.candidates
                             else "No street of this name has an address "
                             f"point within {self.ADDRESS_NEAR_SPAN} of this "
-                            "number. Check the street name with "
+                            "number, and no street segment's address range "
+                            "holds it. Check the street name with "
                             "get_distinct_values on STREET_NAME (bare name, "
                             "upper case, no AVE/ST)."
                         )
@@ -2087,9 +2267,10 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                     }
                 )
             else:
-                records.append(
-                    self._address_record(raw, matches[i], parsed[i])
-                )
+                record = self._address_record(raw, matches[i], parsed[i])
+                if i in approximate and record["status"] == "not_found":
+                    record["approximate"] = approximate[i]
+                records.append(record)
 
         counts = {
             s: sum(1 for r in records if r["status"] == s)
@@ -2165,6 +2346,13 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 )
             else:
                 lines.append(f"### {r['input']} -> {r['status'].upper()}")
+            if r.get("approximate"):
+                a = r["approximate"]
+                lines.append(
+                    f"  approximate point (lon, lat): {a['lon']:.6f}, "
+                    f"{a['lat']:.6f} -- on the centreline of "
+                    f"{a['street']}, address range {a['range']}"
+                )
             if r.get("candidates"):
                 lines.append(
                     "  candidates: " + "; ".join(r["candidates"])
@@ -2265,6 +2453,22 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                                 "match: other streets with this number, "
                                 "or the nearest numbers on the street."
                             ),
+                        },
+                        "approximate": {
+                            "type": "object",
+                            "description": (
+                                "For a not_found row whose number has "
+                                "no address point: where the street "
+                                "layer's address range puts it, on the "
+                                "street centreline. Not a property."
+                            ),
+                            "required": ["lon", "lat", "street", "range"],
+                            "properties": {
+                                "lon": {"type": "number"},
+                                "lat": {"type": "number"},
+                                "street": {"type": "string"},
+                                "range": {"type": "string"},
+                            },
                         },
                         "note": {"type": "string"},
                     },

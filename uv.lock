@@ -1073,8 +1073,8 @@ requires-dist = [
     { name = "aiohttp", marker = "extra == 'dev'", specifier = ">=3.14.5" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.0.0" },
-    { name = "opencontext-arcgis-hub", git = "https://github.com/codeforanchorage/opencontext-arcgis-hub?rev=v1.6.1" },
-    { name = "opencontext-core", git = "https://github.com/codeforanchorage/opencontext-core?rev=v1.5.0" },
+    { name = "opencontext-arcgis-hub", git = "https://github.com/codeforanchorage/opencontext-arcgis-hub?rev=v1.7.0" },
+    { name = "opencontext-core", git = "https://github.com/codeforanchorage/opencontext-core?rev=v1.5.1" },
     { name = "pip-audit", marker = "extra == 'dev'", specifier = ">=2.0.0" },
     { name = "pyclipper", specifier = ">=1.4.0" },
     { name = "pydantic", specifier = ">=2.14.3" },
@@ -1090,8 +1090,8 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "opencontext-arcgis-hub"
-version = "1.6.1"
-source = { git = "https://github.com/codeforanchorage/opencontext-arcgis-hub?rev=v1.6.1#9ff37b5b670565b77b8acf825e7ec5abee724293" }
+version = "1.7.0"
+source = { git = "https://github.com/codeforanchorage/opencontext-arcgis-hub?rev=v1.7.0#42dca3a2cb2220c81a5e151f9254d3b276aca074" }
 dependencies = [
     { name = "httpx" },
     { name = "pyclipper" },
@@ -1100,8 +1100,8 @@ dependencies = [
 
 [[package]]
 name = "opencontext-core"
-version = "1.5.0"
-source = { git = "https://github.com/codeforanchorage/opencontext-core?rev=v1.5.0#26529519c21ff86dbe0c3e1d17f57cf95d21f475" }
+version = "1.5.1"
+source = { git = "https://github.com/codeforanchorage/opencontext-core?rev=v1.5.1#703d00267056123a26d6180a60bd8509824d8f01" }
 dependencies = [
     { name = "pydantic" },
     { name = "python-json-logger" },

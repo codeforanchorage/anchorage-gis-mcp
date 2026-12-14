@@ -35,3 +35,11 @@ class AnchorageGISPluginConfig(ArcGISHubPluginConfig):
             "(Addresses_Hosted) used by find_address"
         ),
     )
+    streets_item_id: str = Field(
+        default="9072014f74064419b0641bfc701f0ebd",
+        description=(
+            "Portal item ID of the street-centreline layer "
+            "(Streets_Hosted), whose address ranges place a house "
+            "number that has no address point"
+        ),
+    )
