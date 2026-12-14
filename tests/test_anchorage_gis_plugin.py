@@ -37,7 +37,7 @@ class TestPluginAttributes:
         plugin = AnchorageGISPlugin(anchorage_config)
         assert plugin.plugin_name == "anchorage_gis"
         assert plugin.plugin_type == PluginType.OPEN_DATA
-        assert plugin.plugin_version == "1.5.0"
+        assert plugin.plugin_version == "1.5.1"
 
 
 # ── Initialization ─────────────────────────────────────────────────────
@@ -1017,6 +1017,39 @@ class TestFootprintForParcel:
         assert ids == ["00908111000", "00908111001"]
         assert "00908111000" in caveat["message"]
         assert "00908111000" in text
+
+    @pytest.mark.asyncio
+    async def test_exact_eleven_digit_id_is_not_ambiguous(self, plugin):
+        """A unit carries its parent's number in GIS_ParcelNum11, so
+        the lookup returns it alongside the parcel asked for. The
+        ambiguity message named that parcel as a candidate to re-call
+        with, and the re-call gave the same message again."""
+        land = {
+            "attributes": _fp_parcel_attrs(
+                Parcel_ID="00908111000",
+                GIS_ParcelNum11="00908111000",
+                Parcel_Address="3600 DENALI ST",
+            ),
+            "geometry": {"rings": _FP_SQUARE_RINGS},
+        }
+        unit = {
+            "attributes": _fp_parcel_attrs(
+                Parcel_ID="00908111001",
+                GIS_ParcelNum11="00908111000",
+                Parcel_Address="3600 DENALI ST",
+                Lot_Size=None,
+            ),
+            "geometry": {"rings": _FP_SQUARE_RINGS},
+        }
+        for asked in ("00908111000", "009-081-11-000"):
+            text = await _fp_run(plugin, [unit, land], [], parcel_id=asked)
+            assert "matched 2 parcel records" not in text
+            assert "parcel `00908111000`" in text
+        # The base number alone still names both records.
+        text = await _fp_run(
+            plugin, [unit, land], [], parcel_id="009-081-11"
+        )
+        assert "matched 2 parcel records" in text
 
     # -- zoning normalization / cap table --
 

@@ -58,7 +58,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -1193,6 +1193,22 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                     }
                 ],
             }
+
+        # An 11-digit number names ONE record. A condominium or leased
+        # unit carries its parent's number in GIS_ParcelNum11, so the
+        # WHERE above also returns the units filed under the parcel
+        # asked for. The ambiguity message then listed that parcel as
+        # a candidate and told the caller to re-call with it -- which
+        # gave the same message again (00908111000, Loussac Library).
+        digits = self._parcel_digits(parcel_id) or ""
+        if len(digits) == 11:
+            exact = [
+                f
+                for f in features
+                if (f.get("attributes") or {}).get("Parcel_ID") == digits
+            ]
+            if exact:
+                features = exact
 
         distinct_ids = {
             (f.get("attributes") or {}).get("Parcel_ID")
