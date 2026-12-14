@@ -460,3 +460,18 @@ class TestParcelFieldHint:
         assert f(["Parcel_Account", "Parcel_ID_Count", "Name"]) == [
             "Parcel_Account"
         ]
+
+
+class TestFootprintCoverageIsAPercentage:
+    """coverage_pct was a percentage in coverage_by_polygon (42.0) and a
+    ratio in footprint_for_parcel (0.42). Both are percentages now, and
+    the district cap beside it is in the same unit."""
+
+    def test_the_schema_names_percentages(self):
+        from plugins.anchorage_gis.plugin import AnchorageGISPlugin
+
+        schema = AnchorageGISPlugin.FOOTPRINT_OUTPUT_SCHEMA
+        props = schema["properties"]["result"]["properties"]
+        assert "PERCENTAGE" in props["coverage_pct"]["description"]
+        assert "PERCENTAGE" in props["district_max_coverage_pct"]["description"]
+        assert "district_max_coverage" not in props

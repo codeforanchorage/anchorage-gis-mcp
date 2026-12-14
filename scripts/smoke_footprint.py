@@ -117,22 +117,22 @@ async def main() -> None:
         p = payload_of(text)
         check(
             "2. attached-housing clip (2141 Dawnlight Ct < 100%)",
-            0.10 < p.get("coverage_pct", 99) < 0.80,
+            10 < p.get("coverage_pct", 999) < 80,
             f"coverage={p.get('coverage_pct')}",
         )
 
         # 3. Clean detached-ish case in the 30-55% band.
         text = await run_tool(plugin, "00326477000")
         p = payload_of(text)
-        in_band = 0.30 <= p.get("coverage_pct", 0) <= 0.55
+        in_band = 30 <= p.get("coverage_pct", 0) <= 55
         # R2D: Table 21.06-1 attaches note 3 to R-1 / R-1A only, so the
         # conditional 50% figure must NOT be offered here.
         no_note3 = "headroom_if_note3_50pct" not in p
         check(
             "3. detached case (1820 Parkside Dr, 30-55%, no note 3)",
-            in_band and no_note3 and p.get("district_max_coverage") == 0.40,
+            in_band and no_note3 and p.get("district_max_coverage_pct") == 40.0,
             f"coverage={p.get('coverage_pct')} "
-            f"cap={p.get('district_max_coverage')} "
+            f"cap={p.get('district_max_coverage_pct')} "
             f"note3={p.get('headroom_if_note3_50pct')}",
         )
 
@@ -157,7 +157,7 @@ async def main() -> None:
         check(
             f"4. big-lot headroom ({big_id})",
             p.get("adu_footprint_headroom_sqft", -1) > 0
-            and p.get("district_max_coverage") == 0.40,
+            and p.get("district_max_coverage_pct") == 40.0,
             f"headroom={p.get('adu_footprint_headroom_sqft')} "
             f"lot={p.get('lot_size_sqft')}",
         )

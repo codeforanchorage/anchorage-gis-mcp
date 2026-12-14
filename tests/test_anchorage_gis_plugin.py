@@ -37,7 +37,7 @@ class TestPluginAttributes:
         plugin = AnchorageGISPlugin(anchorage_config)
         assert plugin.plugin_name == "anchorage_gis"
         assert plugin.plugin_type == PluginType.OPEN_DATA
-        assert plugin.plugin_version == "1.7.0"
+        assert plugin.plugin_version == "1.8.0"
 
 
 # ── Initialization ─────────────────────────────────────────────────────
@@ -623,7 +623,7 @@ class TestFootprintOverlayRecords:
             in first.kwargs["data"]["where"]
         )
         assert "is not a land parcel" not in text
-        assert s["result"]["coverage_pct"] == 0.5
+        assert s["result"]["coverage_pct"] == 50.0
         assert s["result"]["gis_category"] == "Economic"
         assert "economic_record" in [c["code"] for c in s["caveats"]]
 
@@ -1249,8 +1249,8 @@ class TestFootprintForParcel:
             ],
         )
         assert '"existing_footprint_sqft": 1076' in text
-        assert '"coverage_pct": 0.25' in text
-        assert '"district_max_coverage": 0.4' in text
+        assert '"coverage_pct": 25.0' in text
+        assert '"district_max_coverage_pct": 40.0' in text
         assert '"max_footprint_sqft": 1722' in text
         assert '"adu_footprint_headroom_sqft": 646' in text
         assert '"building_count": 1' in text
@@ -1293,7 +1293,7 @@ class TestFootprintForParcel:
                 )
             ],
         )
-        assert f'"district_max_coverage": {cap}' in text
+        assert f'"district_max_coverage_pct": {cap * 100:.1f}' in text
         # Both figures are always named, so a reader can see the cap
         # is conditional whichever one was applied.
         assert "depends on the dwelling type" in text
@@ -1316,7 +1316,7 @@ class TestFootprintForParcel:
                 )
             ],
         )
-        assert '"district_max_coverage": 0.4' in text
+        assert '"district_max_coverage_pct": 40.0' in text
         assert "note3" not in text
         assert "note 3" not in text
 
@@ -1340,7 +1340,7 @@ class TestFootprintForParcel:
         )
         # 200 m2 = 2,152.78 sqft, NOT the whole 8,400 m2 building.
         assert '"existing_footprint_sqft": 2153' in text
-        assert '"coverage_pct": 0.5' in text
+        assert '"coverage_pct": 50.0' in text
 
     @pytest.mark.asyncio
     async def test_not_found(self, plugin):
@@ -1392,9 +1392,9 @@ class TestFootprintForParcel:
             feats,
             [_fp_building([[[5, 5], [15, 5], [15, 15], [5, 15], [5, 5]]])],
         )
-        assert '"district_max_coverage": null' in text
+        assert '"district_max_coverage_pct": null' in text
         assert "21.10" in text
-        assert '"coverage_pct": 0.25' in text  # coverage still computed
+        assert '"coverage_pct": 25.0' in text  # coverage still computed
 
     @pytest.mark.asyncio
     async def test_r4a_unrestricted_skips_headroom(self, plugin):
@@ -1409,7 +1409,7 @@ class TestFootprintForParcel:
             feats,
             [_fp_building([[[5, 5], [15, 5], [15, 15], [5, 15], [5, 5]]])],
         )
-        assert '"district_max_coverage": null' in text
+        assert '"district_max_coverage_pct": null' in text
         assert '"adu_footprint_headroom_sqft": null' in text
         assert "unrestricted" in text
 

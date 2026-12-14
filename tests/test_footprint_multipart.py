@@ -87,7 +87,7 @@ class TestEveryPieceOfTheParcelIsTheLot:
         r = s["result"]
         assert r["existing_footprint_sqft"] == round(200 * SQFT)
         assert r["building_count"] == 2
-        assert r["coverage_pct"] == 0.25
+        assert r["coverage_pct"] == 25.0
         assert r["parcel_parts"] == 2
         assert r["coverage_basis"] == "assessor_lot_size"
         assert "multipart_parcel" in _codes(s)
@@ -101,7 +101,7 @@ class TestEveryPieceOfTheParcelIsTheLot:
         rows = [_row([_square(0, 0, 20)], Lot_Size=4306)]
         _, s, _ = await _run(plugin, rows, [_building(5, 5, 10)])
         r = s["result"]
-        assert r["coverage_pct"] == 0.25
+        assert r["coverage_pct"] == 25.0
         assert "parcel_parts" not in r
         assert "multipart_parcel" not in _codes(s)
 
@@ -114,7 +114,7 @@ class TestEveryPieceOfTheParcelIsTheLot:
             _row([_square(0, 0, 20)], Lot_Size=4306),
         ]
         _, s, _ = await _run(plugin, rows, [_building(5, 5, 10)])
-        assert s["result"]["coverage_pct"] == 0.25
+        assert s["result"]["coverage_pct"] == 25.0
         assert s["result"]["mapped_area_sqft"] == round(400 * SQFT)
 
 
@@ -132,7 +132,7 @@ class TestWhenTheLotSizeDescribesOnlyOnePiece:
         text, s, _ = await _run(plugin, rows, [_building(5, 5, 10), _building(105, 5, 10)])
         r = s["result"]
         # 200 m2 over 800 m2 mapped, not over the 400 m2 Lot_Size (50%).
-        assert r["coverage_pct"] == 0.25
+        assert r["coverage_pct"] == 25.0
         assert r["coverage_basis"] == "mapped_area"
         assert r["mapped_area_sqft"] == round(800 * SQFT)
         assert r["max_footprint_sqft"] is None

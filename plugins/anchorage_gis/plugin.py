@@ -59,7 +59,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.7.0"
+    plugin_version = "1.8.0"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -1725,8 +1725,14 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             "total_living_units": attrs.get("Total_Living_Units"),
             "lot_size_sqft": round(lot_sqft),
             "existing_footprint_sqft": round(footprint_sqft),
-            "coverage_pct": round(coverage, 3),
-            "district_max_coverage": cap,
+            # Both are PERCENTAGES (42.0 = 42%), as coverage_pct is in
+            # coverage_by_polygon. They used to be ratios (0.42) under
+            # the same name, so a figure carried from one tool to the
+            # other was off by a factor of 100.
+            "coverage_pct": round(coverage * 100.0, 1),
+            "district_max_coverage_pct": (
+                round(cap * 100.0, 1) if cap is not None else None
+            ),
             "max_footprint_sqft": (
                 round(max_footprint_sqft)
                 if max_footprint_sqft is not None
@@ -2595,13 +2601,16 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                         "type": "number",
                         "minimum": 0,
                         "description": (
-                            "A RATIO (0.42 = 42%), not a percentage, "
-                            "and uncapped."
+                            "A PERCENTAGE of the lot (42.0 = 42%), as "
+                            "in coverage_by_polygon. Not capped at 100."
                         ),
                     },
-                    "district_max_coverage": {
+                    "district_max_coverage_pct": {
                         "type": ["number", "null"],
                         "description": (
+                            "The district's cap as a PERCENTAGE of the "
+                            "lot (40.0 = 40%), comparable with "
+                            "coverage_pct. "
                             "null when the district has no mapped "
                             "coverage cap, which also makes "
                             "max_footprint_sqft and the headroom fields "
