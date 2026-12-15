@@ -59,7 +59,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.8.0"
+    plugin_version = "1.8.1"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
