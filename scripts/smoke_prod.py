@@ -106,9 +106,10 @@ try:
     tools = [t["name"] for t in r["result"]["tools"]]
     check(
         "tools/list",
-        len(tools) == 18
+        len(tools) == 19
         and "anchorage_gis__footprint_for_parcel" in tools
-        and "anchorage_gis__find_address" in tools,
+        and "anchorage_gis__find_address" in tools
+        and "anchorage_gis__find_intersection" in tools,
         f"{len(tools)} tools",
     )
     schemas = {
@@ -380,6 +381,37 @@ except Exception as e:
     check("find_address: City Hall matched, a bogus street is not", False,
           repr(e))
 
+# 19a2. find_intersection and find_address cross_streets (2026-12-16)
+try:
+    r = call_tool("find_intersection", {"intersections": [
+        "Huffman Rd & Old Seward Hwy",
+        "Tudor",
+    ]})
+    sc = r.get("result", {}).get("structuredContent") or {}
+    rows = sc.get("rows") or [{}, {}]
+    ok = (
+        rows[0].get("status") == "matched"
+        and rows[0].get("community_council") == "Old Seward/Oceanview"
+        and isinstance(rows[0].get("lon"), float)
+        and rows[1].get("status") == "unreadable"
+    )
+    check("find_intersection: Huffman & Old Seward matched", ok,
+          json.dumps(rows[0])[:120])
+except Exception as e:
+    check("find_intersection: Huffman & Old Seward matched", False, repr(e))
+try:
+    r = call_tool("find_address", {
+        "addresses": ["632 W 6th Ave"], "cross_streets": True,
+    })
+    sc = r.get("result", {}).get("structuredContent") or {}
+    cross = ((sc.get("rows") or [{}])[0]).get("cross_streets") or []
+    ok = bool(cross) and "W 6th Ave" in cross[0].get("streets", [])
+    check("find_address cross_streets: nearest is on W 6th Ave", ok,
+          json.dumps(cross)[:120])
+except Exception as e:
+    check("find_address cross_streets: nearest is on W 6th Ave", False,
+          repr(e))
+
 # 19b. layer_index reaches a layer other than 0, and the default says
 # which layers it did not read
 SCHOOLS = "2de9048dd9434d1cbd1a91d66c6d3593"  # points + 3 area layers
@@ -605,7 +637,7 @@ try:
     names = [t["name"] for t in res.get("tools", [])]
     ok = (
         status == 200
-        and len(names) == 18
+        and len(names) == 19
         and res.get("resultType") == "complete"
         and res.get("ttlMs") == 300_000
         and res.get("cacheScope") == "public"

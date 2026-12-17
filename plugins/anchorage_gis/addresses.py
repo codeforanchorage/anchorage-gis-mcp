@@ -334,8 +334,29 @@ def match_rows(
             and (not best.direction or k[0] == best.direction)
             and (not best.street_type or k[2] == best.street_type)
         ]
+        pool = narrowed or chosen
+        # Written with no direction, and one of the streets is stored
+        # with none: that is the address as written. 216 BUNN ST and
+        # 216 N BUNN ST are two parcels in Mountain View, and "216
+        # Bunn St" used to come back as ambiguous between them.
+        literal = (
+            [k for k in pool if not k[0]]
+            if best and not best.direction
+            else []
+        )
         if len(narrowed) == 1:
             chosen = narrowed
+        elif len(literal) == 1:
+            others = sorted(
+                street_label(k, number) for k in pool if k != literal[0]
+            )
+            chosen = literal
+            notes.append(
+                "Matched as written, with no direction. Also on file "
+                "with a direction, a different address: "
+                + "; ".join(others)
+                + ". Repeat with the direction if that one is meant."
+            )
         else:
             return Match(
                 "ambiguous",
@@ -385,7 +406,30 @@ def match_rows(
         notes.append(f"Stored direction is {key[0]}, not {best.direction}.")
     if best and best.street_type and key[2] and key[2] != best.street_type:
         notes.append(f"Stored street type is {key[2]}, not {best.street_type}.")
-    if is_loose:
+    # The reading that matched (not readings[0]: "300 North Star St"
+    # matches as NORTH STAR, not as N STAR).
+    used = next(
+        (
+            r
+            for r in parsed.readings
+            if (
+                loose(r.name) == loose(key[1]) and not _contradicts(r, key)
+                if is_loose
+                else _fits(r, key)
+            )
+        ),
+        None,
+    )
+    if used and used.direction and not key[0]:
+        # "312 N Lane St" is 312 LANE ST: the layer has no N Lane St.
+        # Say so -- in Mountain View N BUNN ST and BUNN ST are
+        # different blocks.
+        notes.append(
+            f"The address on file has no direction: the {used.direction} "
+            f"written is not part of it. Check that "
+            f"{street_label(key, number)} is the place meant."
+        )
+    if is_loose and key[1] not in {r.name for r in parsed.readings}:
         notes.append(f"Matched on spelling: stored as {key[1]}.")
     return Match("matched", row=row, unit_count=len(units), notes=notes)
 
@@ -405,6 +449,9 @@ def close_streets(
     # same rule would turn "200 EAGLE GLACIER" into 200 EAGLE ST.
     wanted = list(parsed.names)
     wanted += [n.rsplit(" ", 1)[0] for n in parsed.names if " " in n]
+    asked_ordinals = {
+        loose(n) for n in parsed.names if _ORDINAL_RE.match(loose(n))
+    }
     out: List[str] = []
     for name in dict.fromkeys(wanted):
         hits = [loose(name)] if loose(name) in by_loose else []
@@ -412,6 +459,14 @@ def close_streets(
             loose(name), list(by_loose), n=limit, cutoff=0.75
         )
         for hit in hits:
+            # 36TH is not a misspelling of 6TH or 136TH: another
+            # numbered street is another street, often miles away.
+            if (
+                asked_ordinals
+                and _ORDINAL_RE.match(hit)
+                and hit not in asked_ordinals
+            ):
+                continue
             label = street_label(by_loose[hit], number)
             if label not in out:
                 out.append(label)

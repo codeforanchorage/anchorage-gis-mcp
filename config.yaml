@@ -51,6 +51,9 @@ instructions: |
     flood zone, school attendance area) is ONE spatial_query_point call
     on the boundary layer with that point. Do NOT download boundary
     polygons to test containment yourself.
+  - Intersections ("Huffman & Old Seward") are ONE find_intersection
+    call; an address's nearest cross streets are find_address with
+    cross_streets=true.
 
   General workflow:
   1. find_gis_content / search_spatial_layers to DISCOVER layers by topic

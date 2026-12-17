@@ -370,8 +370,11 @@ class TestStreetRangeNeverGuessesTheStreet:
         )
         (found,) = result.structured_content["rows"]
         assert found["approximate"]["street"] == "W 36th Ave"
-        assert found["candidates"]
-        assert "Other possibilities are in candidates" in found["note"]
+        # 26TH and 136TH are other streets, not spellings of 36TH: they
+        # are no longer offered (2026-12-16), and the note no longer
+        # says that no street of that name has the number.
+        assert "candidates" not in found
+        assert "No address point on a street" not in found["note"]
 
     @pytest.mark.asyncio
     async def test_an_ambiguous_number_is_said_not_placed(self, plugin):
@@ -405,7 +408,10 @@ class TestStreetRangeNeverGuessesTheStreet:
         assert result.success
         s = result.structured_content
         (found,) = s["rows"]
-        assert "No street of this name has an address point" in found["note"]
+        # The ranges were never read, so the note must not say that no
+        # range holds the number (it said so until 2026-12-16).
+        assert "did not answer in time" in found["note"]
+        assert "no street segment" not in found["note"]
         assert "search_incomplete" not in [c["code"] for c in s["caveats"]]
 
 

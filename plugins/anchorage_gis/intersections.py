@@ -1,0 +1,252 @@
+"""Reading "Huffman Rd & Old Seward Hwy" against MOA's street
+intersections (Streets_Intersections_Hosted).
+
+The layer has one point per intersection with up to four street labels,
+Street1..Street4, written as people write them ("E 6th Ave", "Mc Phee
+Ave", "Glenn SB on Bragaw"); a label may be null with a later one set.
+Everything here is pure: text in, matches out. The plugin queries.
+
+Built from the logs of 2026-12-15..17: Claude.ai sessions located
+intersections with hand-written ``UPPER(Street1) LIKE '%HUFFMAN R%'``
+clauses, and found the cross streets of some thirty addresses with one
+spatial_query_point call each.
+"""
+
+import math
+import re
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from .addresses import Reading, loose, parse_address
+
+STREET_FIELDS = ("Street1", "Street2", "Street3", "Street4")
+
+# "A & B", "A and B", "A / B", "A @ B", "A at B".
+_SEPARATOR_RE = re.compile(r"\s*(?:&|/|@|\+|\band\b|\bat\b)\s*", re.I)
+
+# Points of one intersection (a divided road, its ramps) lie within
+# this many metres of each other; farther apart is another crossing.
+CLUSTER_M = 150.0
+
+
+def split_intersection(text: Any) -> Optional[Tuple[str, str]]:
+    """The two street names of an intersection, or None when the text
+    does not name exactly two. A city or ZIP after a comma is dropped."""
+    first = str(text or "").split(",")[0].strip()
+    parts = [p.strip() for p in _SEPARATOR_RE.split(first) if p.strip()]
+    if len(parts) != 2:
+        return None
+    return parts[0], parts[1]
+
+
+def street_readings(name: str) -> List[Reading]:
+    """Every way to read a street name (direction, name, type), the
+    same way find_address reads the street part of an address."""
+    return parse_address("1 " + name).readings
+
+
+def search_names(readings: Iterable[Reading]) -> List[str]:
+    """The bare names to search the labels for, shortest first
+    ("OLD SEWARD" before "OLD SEWARD HWY")."""
+    names = {r.name for r in readings}
+    return sorted(names, key=lambda n: (len(n), n))
+
+
+def label_clause(name: str) -> str:
+    """A WHERE clause matching any of the four labels that contains the
+    words of ``name`` in order, whatever lies between them ("LAKE
+    OTIS" finds "Lake Otis Pkwy", "O'MALLEY" finds "O'Malley Rd").
+    Letters, digits and % only, so safe inside a quoted literal.
+
+    Not letter by letter, as find_address's spelling search is: that
+    pattern made the layer refuse several such queries at once with
+    "Unable to perform query" (2026-12-16)."""
+    words = re.findall(r"[A-Z0-9]+", name.upper())
+    pattern = "%".join(words)
+    return "(" + " OR ".join(
+        f"UPPER({f}) LIKE '%{pattern}%'" for f in STREET_FIELDS
+    ) + ")"
+
+
+def _compatible(asked: Reading, stored: Reading) -> bool:
+    """Same street, allowing a direction or type either side left out."""
+    if asked.direction and stored.direction and (
+        asked.direction != stored.direction
+    ):
+        return False
+    if asked.street_type and stored.street_type and (
+        asked.street_type != stored.street_type
+    ):
+        return False
+    return True
+
+
+def label_match(asked: List[Reading], label: str) -> int:
+    """How well a stored label fits the street asked for: 2 the same
+    street, 1 a name that holds the one asked for as whole words ("New
+    Seward Hwy" for "Seward Hwy"), 0 not that street."""
+    stored = street_readings(label)
+    if not stored:
+        return 0
+    best = 0
+    for a in asked:
+        if any(
+            _compatible(a, s) and loose(s.name) == loose(a.name)
+            for s in stored
+        ):
+            return 2
+        # A name that holds the one asked for is judged on the label as
+        # most literally read, its direction and type taken apart:
+        # otherwise "W 6th Ave" would hold "6TH" (asked: E 6th Ave) and
+        # "Tudor Ct" would hold "TUDOR" (asked: Tudor Rd).
+        literal = stored[0]
+        words, have = a.name.split(), literal.name.split()
+        n = len(words)
+        if (
+            n
+            and _compatible(a, literal)
+            and any(
+                have[i : i + n] == words for i in range(len(have) - n + 1)
+            )
+        ):
+            best = 1
+    return best
+
+
+def _labels(attributes: Dict[str, Any]) -> List[str]:
+    out: List[str] = []
+    for f in STREET_FIELDS:
+        value = str(attributes.get(f) or "").strip()
+        if value and value not in out:
+            out.append(value)
+    return out
+
+
+def metres_between(a: Tuple[float, float], b: Tuple[float, float]) -> float:
+    """Distance between two lon/lat points, on a local flat grid (fine
+    at the scale of a city)."""
+    mid = math.radians((a[1] + b[1]) / 2)
+    dx = (b[0] - a[0]) * math.cos(mid) * 111_320.0
+    dy = (b[1] - a[1]) * 110_574.0
+    return math.hypot(dx, dy)
+
+
+def match_intersections(
+    first: List[Reading],
+    second: List[Reading],
+    features: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """The places where the two streets meet, from intersection
+    features (Esri JSON, points in lon/lat).
+
+    A feature counts when one of its labels is the first street and
+    another is the second. Labels that ARE the street asked for win;
+    only when no feature has both does a label that holds the name
+    ("New Seward Hwy" for "Seward Hwy") count, and the second value
+    returned is then True. Points within CLUSTER_M of each other are
+    one place. Each place: {lon, lat, streets, community_council,
+    intersection_ids}."""
+    scored = []
+    for f in features:
+        attributes = f.get("attributes") or {}
+        geometry = f.get("geometry") or {}
+        x, y = geometry.get("x"), geometry.get("y")
+        if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+            continue
+        labels = _labels(attributes)
+        fit_a = {lab: label_match(first, lab) for lab in labels}
+        fit_b = {lab: label_match(second, lab) for lab in labels}
+        best = 0
+        for la, sa in fit_a.items():
+            for lb, sb in fit_b.items():
+                if la != lb and sa and sb:
+                    best = max(best, min(sa, sb))
+        if best:
+            scored.append((best, (float(x), float(y)), attributes, labels))
+    if not scored:
+        return [], False
+    top = max(s[0] for s in scored)
+    kept = [s for s in scored if s[0] == top]
+
+    clusters: List[List[Tuple[Any, ...]]] = []
+    for item in kept:
+        home = None
+        for c in clusters:
+            if any(metres_between(item[1], o[1]) <= CLUSTER_M for o in c):
+                home = c
+                break
+        if home is None:
+            clusters.append([item])
+        else:
+            home.append(item)
+
+    places: List[Dict[str, Any]] = []
+    for c in clusters:
+        lon = sum(i[1][0] for i in c) / len(c)
+        lat = sum(i[1][1] for i in c) / len(c)
+        streets: List[str] = []
+        ids: List[Any] = []
+        councils: List[str] = []
+        for _, _, attributes, labels in c:
+            for lab in labels:
+                if lab not in streets:
+                    streets.append(lab)
+            if attributes.get("IntersectionID") is not None:
+                ids.append(attributes.get("IntersectionID"))
+            council = attributes.get("Community_Council")
+            if council and council not in councils:
+                councils.append(council)
+        places.append(
+            {
+                "lon": round(lon, 6),
+                "lat": round(lat, 6),
+                "streets": streets,
+                "community_council": "; ".join(councils) or None,
+                "intersection_ids": ids,
+            }
+        )
+    places.sort(key=lambda p: (p["community_council"] or "", p["lat"]))
+    return places, top == 1
+
+
+def nearest_intersections(
+    point: Tuple[float, float],
+    features: List[Dict[str, Any]],
+    within_m: float,
+    limit: int = 2,
+) -> List[Dict[str, Any]]:
+    """The intersections nearest a point, nearest first:
+    {streets, distance_m, lon, lat}."""
+    found = []
+    for f in features:
+        geometry = f.get("geometry") or {}
+        x, y = geometry.get("x"), geometry.get("y")
+        if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+            continue
+        # "Unnamed Rd" is a driveway or service road: no use as a
+        # cross street, so a point needs two named streets.
+        labels = [
+            lab
+            for lab in _labels(f.get("attributes") or {})
+            if not lab.upper().startswith("UNNAMED")
+        ]
+        if len(labels) < 2:
+            continue
+        d = metres_between(point, (float(x), float(y)))
+        if d <= within_m:
+            found.append((d, labels, float(x), float(y)))
+    found.sort(key=lambda t: t[0])
+    out: List[Dict[str, Any]] = []
+    for d, labels, x, y in found:
+        if any(o["streets"] == labels for o in out):
+            continue
+        out.append(
+            {
+                "streets": labels,
+                "distance_m": round(d),
+                "lon": round(x, 6),
+                "lat": round(y, 6),
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out

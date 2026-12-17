@@ -40,6 +40,16 @@ from plugins.anchorage_gis.addresses import (
     parse_address,
 )
 from plugins.anchorage_gis.config_schema import AnchorageGISPluginConfig
+from plugins.anchorage_gis.intersections import (
+    CLUSTER_M as CLUSTER_NOTE_M,
+    STREET_FIELDS,
+    label_clause,
+    match_intersections,
+    nearest_intersections,
+    search_names,
+    split_intersection,
+    street_readings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +69,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.8.1"
+    plugin_version = "1.9.0"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -1967,9 +1977,12 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         "RIGHT_ADDRESS_NUM_TO",
     )
 
+    # Seconds the street-range look may take in all (see below).
+    STREET_RANGE_TIMEOUT_S = 6.0
+
     async def _street_range_points(
         self, wanted: Dict[int, Any]
-    ) -> Dict[int, Dict[str, Any]]:
+    ) -> Optional[Dict[int, Dict[str, Any]]]:
         """For each parsed address, the point on the street centreline
         where a segment's address range holds its house number:
         ``{index: {"lon", "lat", "street", "range"}}``.
@@ -1983,7 +1996,8 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         ``{"ambiguous": [labels]}`` instead of a point.
 
         Best-effort: an address no range holds, or a failed request, is
-        left out."""
+        left out. None when the look ran past STREET_RANGE_TIMEOUT_S, so
+        the caller can say the ranges were not read."""
         wanted = {
             i: p for i, p in wanted.items() if (p.house_number or 0) > 0
         }
@@ -2008,26 +2022,46 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             layer_url = await self._resolve_layer_url(
                 self.plugin_config.streets_item_id
             )
-            features: List[Dict[str, Any]] = []
-            # A handful of clauses per request keeps each WHERE short.
-            for start in range(0, len(clauses), 6):
-                data = await self._request_json_with_retry(
-                    f"{layer_url}/query",
-                    method="post",
-                    data={
-                        "f": "json",
-                        "where": WhereValidator.validate(
-                            " OR ".join(clauses[start : start + 6])
-                        ),
-                        "outFields": ",".join(self.STREET_RANGE_FIELDS),
-                        "returnGeometry": "true",
-                        "outSR": "4326",
-                        "resultRecordCount": "1000",
-                    },
-                )
-                features.extend(data.get("features") or [])
+            sem = asyncio.Semaphore(self.ADDRESS_CONCURRENCY)
+
+            async def ask(chunk: List[str]) -> List[Dict[str, Any]]:
+                async with sem:
+                    data = await self._request_json_with_retry(
+                        f"{layer_url}/query",
+                        method="post",
+                        data={
+                            "f": "json",
+                            "where": WhereValidator.validate(
+                                " OR ".join(chunk)
+                            ),
+                            "outFields": ",".join(self.STREET_RANGE_FIELDS),
+                            "returnGeometry": "true",
+                            "outSR": "4326",
+                            "resultRecordCount": "1000",
+                        },
+                    )
+                return data.get("features") or []
+
+            # A handful of clauses per request keeps each WHERE short;
+            # the requests run a few at a time. The whole look is
+            # capped: it only adds an approximate point, and one slow
+            # answer from the street layer (13.6 s, 2026-12-16) held a
+            # two-address call for 14 s.
+            parts = await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        ask(clauses[start : start + 6])
+                        for start in range(0, len(clauses), 6)
+                    )
+                ),
+                timeout=self.STREET_RANGE_TIMEOUT_S,
+            )
+            features: List[Dict[str, Any]] = [f for part in parts for f in part]
         except UpstreamTimeoutError:
             raise
+        except asyncio.TimeoutError:
+            logger.info("find_address street-range lookup timed out")
+            return None
         except Exception as exc:
             logger.info(
                 "find_address street-range lookup failed: %s",
@@ -2158,6 +2192,12 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 f"(got {len(addresses)}). Split the list."
             )
 
+        cross_streets = args.get("cross_streets", False)
+        if not isinstance(cross_streets, bool):
+            raise ToolInputError(
+                f"cross_streets must be true or false (got {cross_streets!r})"
+            )
+
         item_id = self.plugin_config.addresses_item_id
         layer_url = await self._resolve_layer_url(item_id)
         parsed = [parse_address(a) for a in addresses]
@@ -2213,9 +2253,9 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                         m.candidates = close_streets(p, by_number)
                         if m.candidates:
                             m.notes.append(
-                                "No street of that name has this number. "
-                                "Streets that do, with similar names, are in "
-                                "candidates."
+                                "No address point on a street of that "
+                                "name has this number. Streets with "
+                                "similar names that do are in candidates."
                             )
                         else:
                             still.append(i)
@@ -2268,7 +2308,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 unplaced = [
                     i for i in missed if matches[i].status == "not_found"
                 ]
-                placed: Dict[int, Dict[str, Any]] = {}
+                placed: Optional[Dict[int, Dict[str, Any]]] = {}
                 try:
                     placed = await self._street_range_points(
                         {i: parsed[i] for i in unplaced}
@@ -2276,11 +2316,19 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 except UpstreamTimeoutError:
                     # The address-point search above is finished; only
                     # this extra look ran out of time.
-                    placed = {}
+                    placed = None
+                ranges_unread = placed is None and bool(unplaced)
                 for i in unplaced:
                     m = matches[i]
-                    spot = placed.get(i)
-                    if spot and "ambiguous" in spot:
+                    spot = (placed or {}).get(i)
+                    if ranges_unread:
+                        m.notes.append(
+                            "The street layer did not answer in time, so "
+                            "where this number falls along the street "
+                            "was not looked up. Repeat this address on "
+                            "its own for an approximate point."
+                        )
+                    elif spot and "ambiguous" in spot:
                         m.notes.append(
                             "No address point has this number. The "
                             "street layer has it on more than one "
@@ -2307,7 +2355,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                                 else ""
                             )
                         )
-                    elif i in still:
+                    elif i in still and not ranges_unread:
                         m.notes.append(
                             "The street exists but has no address point with "
                             "this number; the nearest numbers are in "
@@ -2362,6 +2410,10 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             for s in ("matched", "ambiguous", "not_found", "unreadable")
         }
         caveats: List[Dict[str, Any]] = []
+        if cross_streets:
+            cross_caveat = await self._add_cross_streets(records)
+            if cross_caveat:
+                caveats.append(cross_caveat)
         if counts["matched"] < len(records):
             caveats.append(
                 {
@@ -2438,6 +2490,14 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                     f"{a['lat']:.6f} -- on the centreline of "
                     f"{a['street']}, address range {a['range']}"
                 )
+            if r.get("cross_streets"):
+                lines.append(
+                    "  nearest intersections: "
+                    + "; ".join(
+                        " & ".join(c["streets"]) + f" ({c['distance_m']} m)"
+                        for c in r["cross_streets"]
+                    )
+                )
             if r.get("candidates"):
                 lines.append(
                     "  candidates: " + "; ".join(r["candidates"])
@@ -2453,6 +2513,392 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             "for ownership and value._"
         )
         return "\n".join(lines), structured
+
+    # ── Street intersections ─────────────────────────────────────────
+
+    INTERSECTION_MAX = 25
+    # find_address cross_streets: how far from an address to look, and
+    # how many addresses share one request (one multipoint query).
+    CROSS_STREETS_WITHIN_M = 250.0
+    CROSS_STREETS_PER_REQUEST = 10
+    INTERSECTION_FIELDS = STREET_FIELDS + (
+        "Community_Council",
+        "IntersectionID",
+    )
+
+    async def _intersection_query(
+        self, layer_url: str, extra: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        data = await self._request_json_with_retry(
+            f"{layer_url}/query",
+            method="post",
+            data={
+                "f": "json",
+                "outFields": ",".join(self.INTERSECTION_FIELDS),
+                "returnGeometry": "true",
+                "outSR": "4326",
+                "resultRecordCount": "2000",
+                **extra,
+            },
+        )
+        return data.get("features") or []
+
+    async def _add_cross_streets(
+        self, records: List[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """Put the nearest intersections on every located row (matched,
+        or not found with an approximate point). Returns a caveat when
+        the lookup failed, else None. One multipoint query, buffered
+        server-side, per CROSS_STREETS_PER_REQUEST addresses."""
+        located: List[Tuple[Dict[str, Any], Tuple[float, float]]] = []
+        for r in records:
+            if r["status"] == "matched" and isinstance(
+                r.get("lon"), (int, float)
+            ) and isinstance(r.get("lat"), (int, float)):
+                located.append((r, (float(r["lon"]), float(r["lat"]))))
+            elif r.get("approximate"):
+                a = r["approximate"]
+                located.append((r, (float(a["lon"]), float(a["lat"]))))
+        if not located:
+            return None
+        try:
+            layer_url = await self._resolve_layer_url(
+                self.plugin_config.intersections_item_id
+            )
+            sem = asyncio.Semaphore(self.ADDRESS_CONCURRENCY)
+            step = self.CROSS_STREETS_PER_REQUEST
+
+            async def ask(group: List[Any]) -> List[Dict[str, Any]]:
+                self._check_budget()
+                async with sem:
+                    return await self._intersection_query(
+                        layer_url,
+                        {
+                            "where": "1=1",
+                            "geometry": json.dumps(
+                                {
+                                    "points": [
+                                        [round(x, 7), round(y, 7)]
+                                        for _, (x, y) in group
+                                    ],
+                                    "spatialReference": {"wkid": 4326},
+                                }
+                            ),
+                            "geometryType": "esriGeometryMultipoint",
+                            "inSR": "4326",
+                            "spatialRel": "esriSpatialRelIntersects",
+                            "distance": f"{self.CROSS_STREETS_WITHIN_M:g}",
+                            "units": "esriSRUnit_Meter",
+                        },
+                    )
+
+            groups = [
+                located[i : i + step] for i in range(0, len(located), step)
+            ]
+            parts = await asyncio.gather(*(ask(g) for g in groups))
+        except UpstreamTimeoutError:
+            reason = "the call ran out of time"
+        except Exception as exc:
+            logger.info(
+                "find_address cross streets failed: %s", type(exc).__name__
+            )
+            reason = "the intersection layer could not be read"
+        else:
+            for group, features in zip(groups, parts):
+                for r, point in group:
+                    r["cross_streets"] = nearest_intersections(
+                        point, features, self.CROSS_STREETS_WITHIN_M
+                    )
+            return None
+        return {
+            "code": "cross_streets_unavailable",
+            "message": (
+                f"Cross streets were not added: {reason}. The addresses "
+                f"above are complete; ask again for the cross streets "
+                f"of fewer addresses."
+            ),
+        }
+
+    async def _find_intersection(
+        self, args: Dict[str, Any]
+    ) -> Tuple[str, Dict[str, Any]]:
+        raw_list = args.get("intersections")
+        if isinstance(raw_list, str):
+            raw_list = re.split(r"[\n;]+", raw_list)
+        if raw_list is None and args.get("intersection"):
+            raw_list = [args.get("intersection")]
+        wanted = [
+            str(a).strip()
+            for a in (raw_list or [])
+            if a is not None and str(a).strip()
+        ]
+        if not wanted:
+            raise ToolInputError(
+                "intersections is required: a list such as "
+                "['Huffman Rd & Old Seward Hwy', 'DeBarr Rd & Muldoon Rd']."
+            )
+        if len(wanted) > self.INTERSECTION_MAX:
+            raise ToolInputError(
+                f"At most {self.INTERSECTION_MAX} intersections per call "
+                f"(got {len(wanted)}). Split the list."
+            )
+        item_id = self.plugin_config.intersections_item_id
+        layer_url = await self._resolve_layer_url(item_id)
+
+        pairs: List[Optional[Tuple[List[Any], List[Any], Tuple[str, str]]]] = []
+        for text in wanted:
+            names = split_intersection(text)
+            if not names:
+                pairs.append(None)
+                continue
+            a, b = street_readings(names[0]), street_readings(names[1])
+            pairs.append((a, b, names) if a and b else None)
+
+        sem = asyncio.Semaphore(self.ADDRESS_CONCURRENCY)
+
+        async def ask(a: List[Any], b: List[Any]) -> List[Dict[str, Any]]:
+            # The shortest name of each street ("OLD SEWARD", not "OLD
+            # SEWARD HWY"): labels are then matched in full here.
+            where = (
+                label_clause(search_names(a)[0])
+                + " AND "
+                + label_clause(search_names(b)[0])
+            )
+            self._check_budget()
+            async with sem:
+                return await self._intersection_query(
+                    layer_url, {"where": WhereValidator.validate(where)}
+                )
+
+        # One pair the layer refuses must not fail the others.
+        results = await asyncio.gather(
+            *(ask(p[0], p[1]) for p in pairs if p), return_exceptions=True
+        )
+        for r in results:
+            if isinstance(r, UpstreamTimeoutError):
+                raise r
+        found = iter(results)
+        failed = 0
+
+        rows: List[Dict[str, Any]] = []
+        for text, pair in zip(wanted, pairs):
+            if pair is None:
+                rows.append(
+                    {
+                        "input": text,
+                        "status": "unreadable",
+                        "note": (
+                            "Name two streets joined by &, 'and', / or @ "
+                            "('Huffman Rd & Old Seward Hwy'). For a street "
+                            "address use find_address."
+                        ),
+                    }
+                )
+                continue
+            a, b, names = pair
+            features = next(found)
+            row: Dict[str, Any] = {"input": text}
+            notes: List[str] = []
+            if isinstance(features, BaseException):
+                failed += 1
+                logger.info(
+                    "find_intersection query failed: %s",
+                    type(features).__name__,
+                )
+                row["status"] = "not_found"
+                row["note"] = (
+                    "Not looked up: the intersection layer refused the "
+                    "query. Repeat this one on its own."
+                )
+                rows.append(row)
+                continue
+            places, partial = match_intersections(a, b, features)
+            if not places:
+                row["status"] = "not_found"
+                notes.append(
+                    f"No intersection point has both {names[0]} and "
+                    f"{names[1]}. They may not meet, or one name may be "
+                    f"spelled differently: check it with "
+                    f"get_distinct_values on Street1 of this layer "
+                    f"(`{item_id}`, like='<part of the name>')."
+                )
+            else:
+                row["status"] = "matched" if len(places) == 1 else "multiple"
+                if len(places) == 1:
+                    row["lon"] = places[0]["lon"]
+                    row["lat"] = places[0]["lat"]
+                    row["community_council"] = places[0]["community_council"]
+                else:
+                    notes.append(
+                        f"These streets meet at {len(places)} places "
+                        f"(more than {CLUSTER_NOTE_M:g} m apart); each is "
+                        f"in places. Use the direction (E/W/N/S) or the "
+                        f"community council to say which."
+                    )
+                row["places"] = places
+                if partial:
+                    notes.append(
+                        "No street on file is named exactly as written; "
+                        "these are streets whose names contain it (see "
+                        "each place's streets). Check that one is the "
+                        "street meant."
+                    )
+            if notes:
+                row["note"] = " ".join(notes)
+            rows.append(row)
+
+        counts = {
+            k: sum(1 for r in rows if r["status"] == k)
+            for k in ("matched", "multiple", "not_found", "unreadable")
+        }
+        caveats: List[Dict[str, Any]] = []
+        if failed:
+            caveats.append(
+                {
+                    "code": "search_incomplete",
+                    "count": failed,
+                    "message": (
+                        f"{failed} intersection(s) were not looked up "
+                        f"because the layer refused the query; their "
+                        f"rows say so. Repeat them before treating them "
+                        f"as not found."
+                    ),
+                }
+            )
+        if counts["matched"] < len(rows):
+            n = len(rows) - counts["matched"]
+            caveats.append(
+                {
+                    "code": "intersections_unresolved",
+                    "count": n,
+                    "message": (
+                        f"{n} of {len(rows)} intersection(s) did not "
+                        f"resolve to one place; see each row's status "
+                        f"and note."
+                    ),
+                }
+            )
+        structured = {
+            "query": {"intersections": wanted},
+            "summary": {"requested": len(rows), **counts},
+            "rows": rows,
+            "caveats": caveats,
+        }
+        lines = [
+            f"## Intersection lookup: {counts['matched']} of {len(rows)} "
+            f"matched",
+            f"**Layer:** Streets_Intersections_Hosted (`{item_id}`), the "
+            f"Municipality's street intersection points.",
+        ]
+        lines.extend(f"**NOTE:** {c['message']}" for c in caveats)
+        lines.append("")
+        for r in rows:
+            lines.append(f"### {r['input']} -> {r['status'].upper()}")
+            for place in r.get("places") or []:
+                lines.append(
+                    f"  point (lon, lat): {place['lon']:.6f}, "
+                    f"{place['lat']:.6f}  |  community council: "
+                    f"{place['community_council']}  |  streets: "
+                    + ", ".join(place["streets"])
+                )
+            if r.get("note"):
+                lines.append(f"  note: {r['note']}")
+            lines.append("")
+        lines.append(
+            "_For what is near an intersection, pass its lon/lat to "
+            "spatial_query_point with a distance; for the boundary it "
+            "falls in (zoning, council), without one._"
+        )
+        return "\n".join(lines), structured
+
+    CROSS_STREET_SCHEMA = {
+        "type": "object",
+        "required": ["streets", "distance_m", "lon", "lat"],
+        "properties": {
+            "streets": {"type": "array", "items": {"type": "string"}},
+            "distance_m": {"type": "number", "minimum": 0},
+            "lon": {"type": "number"},
+            "lat": {"type": "number"},
+        },
+    }
+
+    FIND_INTERSECTION_OUTPUT_SCHEMA = {
+        "type": "object",
+        "required": ["query", "summary", "rows", "caveats"],
+        "additionalProperties": False,
+        "properties": {
+            "query": {
+                "type": "object",
+                "properties": {
+                    "intersections": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    }
+                },
+            },
+            "summary": {
+                "type": "object",
+                "required": ["requested", "matched"],
+                "properties": {
+                    "requested": {"type": "integer", "minimum": 0},
+                    "matched": {"type": "integer", "minimum": 0},
+                    "multiple": {"type": "integer", "minimum": 0},
+                    "not_found": {"type": "integer", "minimum": 0},
+                    "unreadable": {"type": "integer", "minimum": 0},
+                },
+            },
+            "rows": {
+                "type": "array",
+                "description": "One per intersection, in the order given.",
+                "items": {
+                    "type": "object",
+                    "required": ["input", "status"],
+                    "properties": {
+                        "input": {"type": "string"},
+                        "status": {
+                            "type": "string",
+                            "enum": [
+                                "matched",
+                                "multiple",
+                                "not_found",
+                                "unreadable",
+                            ],
+                            "description": (
+                                "'multiple': the streets meet at more "
+                                "than one place; all are in places."
+                            ),
+                        },
+                        "lon": {"type": ["number", "null"]},
+                        "lat": {"type": ["number", "null"]},
+                        "community_council": {"type": ["string", "null"]},
+                        "places": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["lon", "lat", "streets"],
+                                "properties": {
+                                    "lon": {"type": "number"},
+                                    "lat": {"type": "number"},
+                                    "streets": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                    "community_council": {
+                                        "type": ["string", "null"]
+                                    },
+                                    "intersection_ids": {
+                                        "type": "array",
+                                    },
+                                },
+                            },
+                        },
+                        "note": {"type": "string"},
+                    },
+                },
+            },
+            "caveats": ArcGISHubPlugin._CAVEATS_SCHEMA,
+        },
+    }
 
     FIND_ADDRESS_OUTPUT_SCHEMA = {
         "type": "object",
@@ -2554,6 +3000,15 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                                 "street": {"type": "string"},
                                 "range": {"type": "string"},
                             },
+                        },
+                        "cross_streets": {
+                            "type": "array",
+                            "description": (
+                                "With cross_streets=true: the nearest "
+                                "intersections to the point (or the "
+                                "approximate point), nearest first."
+                            ),
+                            "items": CROSS_STREET_SCHEMA,
                         },
                         "note": {"type": "string"},
                     },
@@ -2716,6 +3171,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         **ArcGISHubPlugin.TOOL_TITLES,
         "find_parcel": "Find Parcel",
         "find_address": "Find Address",
+        "find_intersection": "Find Intersection",
         "footprint_for_parcel": "Lot Coverage for Parcel",
     }
 
@@ -2724,6 +3180,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         "coverage_by_polygon": COVERAGE_OUTPUT_SCHEMA,
         "find_parcel": FIND_PARCEL_OUTPUT_SCHEMA,
         "find_address": FIND_ADDRESS_OUTPUT_SCHEMA,
+        "find_intersection": FIND_INTERSECTION_OUTPUT_SCHEMA,
         "footprint_for_parcel": FOOTPRINT_OUTPUT_SCHEMA,
     }
 
@@ -2866,17 +3323,62 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                         "description": (
                             "Street addresses, one per entry: house "
                             "number and street, optionally unit, city, "
-                            "ZIP. Not place names or intersections."
+                            "ZIP. Not place names; for an intersection "
+                            "use find_intersection."
+                        ),
+                    },
+                    "cross_streets": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Also give each address's two nearest "
+                            "street intersections (within "
+                            f"{self.CROSS_STREETS_WITHIN_M:g} m) and "
+                            "their distance."
                         ),
                     },
                 },
                 "required": ["addresses"],
             },
         )
+        find_intersection = ToolDefinition(
+            name="find_intersection",
+            description=(
+                f"Locate {city} street INTERSECTIONS: up to "
+                f"{self.INTERSECTION_MAX} in one call, written as "
+                f"people do ('Huffman Rd & Old Seward Hwy', 'DeBarr "
+                f"and Muldoon', 'E 6th Ave / Gambell St'). Each comes "
+                f"back with its point (lon/lat) and community council, "
+                f"from MOA's street intersection points. Do not build "
+                f"WHERE clauses on the intersection layer for this. "
+                f"For the cross streets nearest an ADDRESS use "
+                f"find_address with cross_streets=true."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "intersections": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": self.INTERSECTION_MAX,
+                        "description": (
+                            "Two street names per entry joined by &, "
+                            "'and', / or @. Direction and street type "
+                            "are optional."
+                        ),
+                    },
+                },
+                "required": ["intersections"],
+            },
+        )
         tools = super()._tool_definitions()
         names = [t.name for t in tools]
         tools.insert(names.index("get_distinct_values") + 1, find_parcel)
         tools.insert(names.index("get_distinct_values") + 2, find_address)
+        tools.insert(
+            names.index("get_distinct_values") + 3, find_intersection
+        )
         tools.append(footprint_for_parcel)
         return tools
 
@@ -2887,6 +3389,8 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             return await self._find_parcel(arguments)
         if tool_name == "find_address":
             return await self._find_address(arguments)
+        if tool_name == "find_intersection":
+            return await self._find_intersection(arguments)
         if tool_name == "footprint_for_parcel":
             return await self._footprint_for_parcel(arguments)
         return None

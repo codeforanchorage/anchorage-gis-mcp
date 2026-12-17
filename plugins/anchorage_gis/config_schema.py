@@ -11,7 +11,7 @@ class AnchorageGISPluginConfig(ArcGISHubPluginConfig):
     The shared fields (portal_base_url, gallery_group_id, org_id,
     city_name, gallery_url, timeout) and their validators come from
     opencontext-arcgis-hub. Added here: the Municipality of Anchorage
-    layers footprint_for_parcel and find_address read.
+    layers footprint_for_parcel, find_address and find_intersection read.
     """
 
     property_item_id: str = Field(
@@ -41,5 +41,13 @@ class AnchorageGISPluginConfig(ArcGISHubPluginConfig):
             "Portal item ID of the street-centreline layer "
             "(Streets_Hosted), whose address ranges place a house "
             "number that has no address point"
+        ),
+    )
+    intersections_item_id: str = Field(
+        default="aa2c053c590046a7b4f17583110ea72a",
+        description=(
+            "Portal item ID of the street-intersection layer "
+            "(Streets_Intersections_Hosted) used by find_intersection "
+            "and by find_address's cross_streets"
         ),
     )
