@@ -69,7 +69,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.9.0"
+    plugin_version = "1.10.0"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -269,6 +269,25 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         "plats": ("subdivisions",),
         "centerline": ("streets",),
         "centerlines": ("streets",),
+    }
+
+    # Subjects asked for more than once that this portal does not
+    # publish. Shown only when a search finds nothing with all the
+    # topic's words, so a layer published later is found instead.
+    _NO_SIGNALS = (
+        "The Municipality publishes no traffic signal layer on this "
+        "portal (no item for signals or traffic lights as of "
+        "2026-12-21). Do not answer from a layer that only shares a "
+        "word with the topic: say that signal locations are not "
+        "available here. Nearest data: Streets_Hosted (speed limit, "
+        "lanes, street class, maintenance agency) and the street "
+        "intersection points (find_intersection)."
+    )
+    TOPICS_NOT_PUBLISHED = {
+        "signal": _NO_SIGNALS,
+        "traffic light": _NO_SIGNALS,
+        "stoplight": _NO_SIGNALS,
+        "stop light": _NO_SIGNALS,
     }
 
     # ── Parcel tools ─────────────────────────────────────────────────────

@@ -434,6 +434,34 @@ except Exception as e:
           False, repr(e))
 
 
+# 19b2. get_layer_schema, with no layer chosen, names the other layers
+try:
+    r = call_tool("get_layer_schema", {"item_id": SCHOOLS})
+    caveats = (r.get("result", {}).get("structuredContent") or {}).get(
+        "caveats", []
+    )
+    ok = bool(caveats) and caveats[0].get("code") == "other_layers"
+    check("get_layer_schema: default layer names the others", ok,
+          f"caveats={[c.get('code') for c in caveats]}")
+except Exception as e:
+    check("get_layer_schema: default layer names the others", False, repr(e))
+
+
+# 19b3. a topic the portal does not publish says so
+try:
+    r = call_tool("find_gis_content", {"topic": "traffic signals"})
+    codes = [
+        c.get("code")
+        for c in (r.get("result", {}).get("structuredContent") or {})
+        .get("caveats", [])
+    ]
+    check("find_gis_content: traffic signals -> not_published",
+          "not_published" in codes, f"caveats={codes}")
+except Exception as e:
+    check("find_gis_content: traffic signals -> not_published",
+          False, repr(e))
+
+
 # 19c. the two-layer tools reach a layer other than 0: addresses on one
 # street counted per elementary attendance area (layer 1 of SCHOOLS,
 # whose layer 0 is the school points)

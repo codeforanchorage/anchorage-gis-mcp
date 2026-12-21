@@ -522,3 +522,26 @@ class TestCrossStreets:
         )
         assert not result.success
         assert "cross_streets must be true or false" in result.error_message
+
+
+# ── 2026-12-21: "traffic signals" searched again; no such layer ───────
+
+
+class TestSignalsNotPublished:
+    @pytest.mark.parametrize(
+        "topic",
+        ["traffic signals", "signal", "Traffic Lights", "stoplights"],
+    )
+    def test_signal_topics_get_the_note(self, topic):
+        from plugins.anchorage_gis.plugin import AnchorageGISPlugin
+
+        caveat = AnchorageGISPlugin._not_published_caveat(topic)
+        assert caveat["code"] == "not_published"
+        assert "no traffic signal layer" in caveat["message"]
+        assert "find_intersection" in caveat["message"]
+
+    @pytest.mark.parametrize("topic", ["street lights", "traffic", "trails"])
+    def test_other_topics_do_not(self, topic):
+        from plugins.anchorage_gis.plugin import AnchorageGISPlugin
+
+        assert AnchorageGISPlugin._not_published_caveat(topic) is None
