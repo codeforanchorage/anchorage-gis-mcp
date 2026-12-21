@@ -37,7 +37,7 @@ class TestPluginAttributes:
         plugin = AnchorageGISPlugin(anchorage_config)
         assert plugin.plugin_name == "anchorage_gis"
         assert plugin.plugin_type == PluginType.OPEN_DATA
-        assert plugin.plugin_version == "1.10.1"
+        assert plugin.plugin_version == "1.11.0"
 
 
 # ── Initialization ─────────────────────────────────────────────────────

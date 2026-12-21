@@ -9,6 +9,9 @@ server_version: "1.8.1"
 # -- see allow_large_body in mcp-stats/terraform/aws/variables.tf. Do not
 # remove it while that exemption is on.
 server_max_body_bytes: 1048576
+# Build the server in Lambda's init phase, not inside the first
+# request. Safe here: the plugin's startup calls nothing upstream.
+server_init_at_import: true
 server_website_url: "https://github.com/codeforanchorage/anchorage-gis-mcp"
 description: "Municipality of Anchorage GIS MCP server - Safe, conversational access to Anchorage GIS maps, apps, and spatial data"
 organization: "Municipality of Anchorage"
