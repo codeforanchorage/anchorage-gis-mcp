@@ -462,6 +462,27 @@ except Exception as e:
           False, repr(e))
 
 
+# 19b4. matches that show the topic come before the ones the portal
+# matched on text inside the item
+try:
+    r = call_tool("find_gis_content", {"topic": "schools"})
+    sc = r.get("result", {}).get("structuredContent") or {}
+    titles = [i.get("title", "") for i in sc.get("items", [])]
+    hidden = [
+        c for c in sc.get("caveats", [])
+        if c.get("code") == "matched_inside_item"
+    ]
+    ok = bool(titles) and "school" in titles[0].lower() and all(
+        t not in titles[:2] for t in (hidden[0]["message"].split(": ", 1)[-1]
+                                      .rstrip(".").split("; ") if hidden else [])
+    )
+    check("find_gis_content: schools lists school layers first", ok,
+          f"first={titles[:2]} hidden={hidden[0]['count'] if hidden else 0}")
+except Exception as e:
+    check("find_gis_content: schools lists school layers first",
+          False, repr(e))
+
+
 # 19c. the two-layer tools reach a layer other than 0: addresses on one
 # street counted per elementary attendance area (layer 1 of SCHOOLS,
 # whose layer 0 is the school points)
