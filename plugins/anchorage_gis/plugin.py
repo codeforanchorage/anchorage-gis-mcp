@@ -69,7 +69,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.11.0"
+    plugin_version = "1.11.1"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -2279,63 +2279,77 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                         else:
                             still.append(i)
                     matches[i] = m
-                if still:
-                    def near_clause(p: Any) -> str:
-                        names = " OR ".join(
-                            [f"STREET_NAME IN ({self._sql_list(p.names)})"]
-                            + [
-                                f"STREET_NAME LIKE '{pattern}'"
-                                for pattern in dict.fromkeys(
-                                    like_pattern(n) for n in p.names[:2]
-                                )
-                                if pattern
-                            ]
-                        )
-                        return (
-                            f"(({names}) AND HOUSE_NUMBER BETWEEN "
-                            f"{max(p.house_number - self.ADDRESS_NEAR_SPAN, 0)}"
-                            f" AND {p.house_number + self.ADDRESS_NEAR_SPAN} "
-                            f"AND (UNIT_ID = '' OR UNIT_ID IS NULL))"
-                        )
-
-                    near = await self._address_fetch(
-                        layer_url, [near_clause(parsed[i]) for i in still]
-                    )
-                    for i in still:
-                        # `near` holds the rows for every address of the
-                        # batch: keep those near THIS number, or another
-                        # address on the same street lends its
-                        # neighbours ("241 N C St" for 10500 C St).
-                        number = parsed[i].house_number or 0
-                        matches[i].candidates = nearest_numbers(
-                            parsed[i],
-                            [
-                                r
-                                for r in near
-                                if isinstance(r.get("HOUSE_NUMBER"), int)
-                                and abs(r["HOUSE_NUMBER"] - number)
-                                <= self.ADDRESS_NEAR_SPAN
-                            ],
-                        )
-
                 # A number with no address point is often a vacant
                 # block. The street layer's address ranges still say
                 # where along the street it falls -- for every address
                 # still not found, including one that was offered
                 # similar street names above (36TH is "similar" to 26TH
                 # and 136TH, which used to end the search there).
+                # Which addresses those are is known already: the look
+                # for nearby numbers below only adds candidates. So the
+                # two run together; one after the other they cost a
+                # miss 0.1-0.35 s more (December 2026).
                 unplaced = [
                     i for i in missed if matches[i].status == "not_found"
                 ]
-                placed: Optional[Dict[int, Dict[str, Any]]] = {}
+
+                async def street_ranges() -> Optional[
+                    Dict[int, Dict[str, Any]]
+                ]:
+                    try:
+                        return await self._street_range_points(
+                            {i: parsed[i] for i in unplaced}
+                        )
+                    except UpstreamTimeoutError:
+                        # The address-point search is finished; only
+                        # this extra look ran out of time.
+                        return None
+
+                range_task = asyncio.ensure_future(street_ranges())
                 try:
-                    placed = await self._street_range_points(
-                        {i: parsed[i] for i in unplaced}
-                    )
-                except UpstreamTimeoutError:
-                    # The address-point search above is finished; only
-                    # this extra look ran out of time.
-                    placed = None
+                    if still:
+                        def near_clause(p: Any) -> str:
+                            names = " OR ".join(
+                                [f"STREET_NAME IN ({self._sql_list(p.names)})"]
+                                + [
+                                    f"STREET_NAME LIKE '{pattern}'"
+                                    for pattern in dict.fromkeys(
+                                        like_pattern(n) for n in p.names[:2]
+                                    )
+                                    if pattern
+                                ]
+                            )
+                            return (
+                                f"(({names}) AND HOUSE_NUMBER BETWEEN "
+                                f"{max(p.house_number - self.ADDRESS_NEAR_SPAN, 0)}"
+                                f" AND {p.house_number + self.ADDRESS_NEAR_SPAN} "
+                                f"AND (UNIT_ID = '' OR UNIT_ID IS NULL))"
+                            )
+
+                        near = await self._address_fetch(
+                            layer_url, [near_clause(parsed[i]) for i in still]
+                        )
+                        for i in still:
+                            # `near` holds the rows for every address of the
+                            # batch: keep those near THIS number, or another
+                            # address on the same street lends its
+                            # neighbours ("241 N C St" for 10500 C St).
+                            number = parsed[i].house_number or 0
+                            matches[i].candidates = nearest_numbers(
+                                parsed[i],
+                                [
+                                    r
+                                    for r in near
+                                    if isinstance(r.get("HOUSE_NUMBER"), int)
+                                    and abs(r["HOUSE_NUMBER"] - number)
+                                    <= self.ADDRESS_NEAR_SPAN
+                                ],
+                            )
+
+                    placed = await range_task
+                except BaseException:
+                    range_task.cancel()
+                    raise
                 ranges_unread = placed is None and bool(unplaced)
                 for i in unplaced:
                     m = matches[i]

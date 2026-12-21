@@ -545,3 +545,71 @@ class TestSignalsNotPublished:
         from plugins.anchorage_gis.plugin import AnchorageGISPlugin
 
         assert AnchorageGISPlugin._not_published_caveat(topic) is None
+
+
+# ── 2026-12-21 speed review: a miss's two extra looks run together ────
+
+
+class TestMissLooksRunTogether:
+    @pytest.mark.asyncio
+    async def test_street_ranges_do_not_wait_for_nearby_numbers(self, plugin):
+        import asyncio
+
+        serve(plugin, [])
+        order = []
+        fetch = plugin._address_fetch
+
+        async def slow_fetch(url, clauses, **kw):
+            near = any("BETWEEN" in c for c in clauses)
+            if near:
+                order.append("near start")
+                await asyncio.sleep(0.05)
+            rows = await fetch(url, clauses, **kw)
+            if near:
+                order.append("near end")
+            return rows
+
+        async def ranges(wanted):
+            order.append("ranges start")
+            await asyncio.sleep(0.01)
+            order.append("ranges end")
+            return {}
+
+        plugin._address_fetch = slow_fetch
+        plugin._street_range_points = ranges
+        result = await plugin.execute_tool(
+            "find_address", {"addresses": ["10500 C St"]}
+        )
+        (found,) = result.structured_content["rows"]
+        assert found["status"] == "not_found"
+        assert order == ["near start", "ranges start", "ranges end", "near end"]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_nearby_look_does_not_leave_the_other_running(
+        self, plugin
+    ):
+        import asyncio
+
+        serve(plugin, [])
+        state = {"cancelled": False}
+        fetch = plugin._address_fetch
+
+        async def failing_fetch(url, clauses, **kw):
+            if any("BETWEEN" in c for c in clauses):
+                await asyncio.sleep(0.01)
+                raise RuntimeError("address layer failed")
+            return await fetch(url, clauses, **kw)
+
+        async def ranges(wanted):
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                state["cancelled"] = True
+                raise
+            return {}
+
+        plugin._address_fetch = failing_fetch
+        plugin._street_range_points = ranges
+        await plugin.execute_tool("find_address", {"addresses": ["10500 C St"]})
+        await asyncio.sleep(0)
+        assert state["cancelled"]
