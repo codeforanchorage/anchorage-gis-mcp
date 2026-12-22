@@ -38,6 +38,7 @@ from plugins.anchorage_gis.addresses import (
     match_rows,
     nearest_numbers,
     parse_address,
+    ParsedAddress,
 )
 from plugins.anchorage_gis.config_schema import AnchorageGISPluginConfig
 from plugins.anchorage_gis.intersections import (
@@ -69,7 +70,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.11.1"
+    plugin_version = "1.11.2"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -1859,6 +1860,34 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     # districts and parcel number, so one call answers all of it.
 
     ADDRESS_MAX = 50
+    # Characters in one address or intersection entry. The longest
+    # address MOA publishes is under 60; a longer entry is not one, and
+    # nothing should parse 50 KB of it.
+    ENTRY_MAX_CHARS = 200
+
+    @classmethod
+    def _clip_long_entries(
+        cls, entries: List[str]
+    ) -> Tuple[List[str], set]:
+        """The entries with any over ENTRY_MAX_CHARS cut to their first
+        40 characters, and the positions of those. An entry that long is
+        answered as unreadable without being parsed or echoed whole; the
+        other entries of the call are answered as usual."""
+        long = {
+            i for i, e in enumerate(entries) if len(e) > cls.ENTRY_MAX_CHARS
+        }
+        return (
+            [e[:40] + "..." if i in long else e for i, e in enumerate(entries)],
+            long,
+        )
+
+    @classmethod
+    def _too_long_note(cls, what: str) -> str:
+        return (
+            f"Longer than {cls.ENTRY_MAX_CHARS} characters, so not read "
+            f"as {what}. Give one per entry."
+        )
+
     # Clauses per upstream request, at most. A clause runs from ~60 to
     # ~300 characters (the nearest-number one), so _address_fetch also
     # packs them by length.
@@ -2210,6 +2239,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 f"At most {self.ADDRESS_MAX} addresses per call "
                 f"(got {len(addresses)}). Split the list."
             )
+        addresses, too_long = self._clip_long_entries(addresses)
 
         cross_streets = args.get("cross_streets", False)
         if not isinstance(cross_streets, bool):
@@ -2219,7 +2249,12 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
 
         item_id = self.plugin_config.addresses_item_id
         layer_url = await self._resolve_layer_url(item_id)
-        parsed = [parse_address(a) for a in addresses]
+        parsed = [
+            ParsedAddress(raw=a, problem="too_long")
+            if i in too_long
+            else parse_address(a)
+            for i, a in enumerate(addresses)
+        ]
         usable = [p for p in parsed if not p.problem]
 
         def clause(p: Any) -> str:
@@ -2421,6 +2456,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 "name or an intersection there is nothing to match."
             ),
             "no_street": "No street name after the house number.",
+            "too_long": self._too_long_note("an address"),
         }
         records: List[Dict[str, Any]] = []
         for i, raw in enumerate(addresses):
@@ -2675,12 +2711,13 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 f"At most {self.INTERSECTION_MAX} intersections per call "
                 f"(got {len(wanted)}). Split the list."
             )
+        wanted, too_long = self._clip_long_entries(wanted)
         item_id = self.plugin_config.intersections_item_id
         layer_url = await self._resolve_layer_url(item_id)
 
         pairs: List[Optional[Tuple[List[Any], List[Any], Tuple[str, str]]]] = []
-        for text in wanted:
-            names = split_intersection(text)
+        for i, text in enumerate(wanted):
+            names = None if i in too_long else split_intersection(text)
             if not names:
                 pairs.append(None)
                 continue
@@ -2714,13 +2751,15 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         failed = 0
 
         rows: List[Dict[str, Any]] = []
-        for text, pair in zip(wanted, pairs):
+        for i, (text, pair) in enumerate(zip(wanted, pairs)):
             if pair is None:
                 rows.append(
                     {
                         "input": text,
                         "status": "unreadable",
-                        "note": (
+                        "note": self._too_long_note("an intersection")
+                        if i in too_long
+                        else (
                             "Name two streets joined by &, 'and', / or @ "
                             "('Huffman Rd & Old Seward Hwy'). For a street "
                             "address use find_address."
@@ -3350,7 +3389,10 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 "properties": {
                     "addresses": {
                         "type": "array",
-                        "items": {"type": "string"},
+                        "items": {
+                            "type": "string",
+                            "maxLength": self.ENTRY_MAX_CHARS,
+                        },
                         "minItems": 1,
                         "maxItems": self.ADDRESS_MAX,
                         "description": (
@@ -3392,7 +3434,10 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 "properties": {
                     "intersections": {
                         "type": "array",
-                        "items": {"type": "string"},
+                        "items": {
+                            "type": "string",
+                            "maxLength": self.ENTRY_MAX_CHARS,
+                        },
                         "minItems": 1,
                         "maxItems": self.INTERSECTION_MAX,
                         "description": (

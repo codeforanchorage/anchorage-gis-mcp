@@ -613,3 +613,86 @@ class TestMissLooksRunTogether:
         await plugin.execute_tool("find_address", {"addresses": ["10500 C St"]})
         await asyncio.sleep(0)
         assert state["cancelled"]
+
+
+class TestLongEntriesAreRefused:
+    """Security review 2026-12-21: the separator pattern cost the square
+    of a run of spaces (10,000 spaces: 1.3 s), and no entry had a length
+    limit."""
+
+    def test_a_long_run_of_spaces_splits_quickly(self):
+        import time
+
+        from plugins.anchorage_gis.intersections import split_intersection
+
+        start = time.perf_counter()
+        assert split_intersection("A" + " " * 200_000 + "B") is None
+        assert time.perf_counter() - start < 0.5
+
+    def test_separators_still_split(self):
+        from plugins.anchorage_gis.intersections import split_intersection
+
+        for text in (
+            "Huffman Rd & Old Seward Hwy",
+            "Huffman Rd&Old Seward Hwy",
+            "Huffman Rd and Old Seward Hwy",
+            "Huffman Rd AT Old Seward Hwy",
+            "Huffman Rd / Old Seward Hwy",
+            "Huffman Rd @ Old Seward Hwy, Anchorage",
+            "Huffman Rd  +  Old Seward Hwy",
+        ):
+            assert split_intersection(text) == (
+                "Huffman Rd", "Old Seward Hwy"
+            ), text
+        assert split_intersection("Sand Lake Rd & Strawberry Rd") == (
+            "Sand Lake Rd", "Strawberry Rd"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_long_intersection_is_unreadable_not_parsed(
+        self, plugin, monkeypatch
+    ):
+        import plugins.anchorage_gis.plugin as module
+
+        seen = []
+        real = module.split_intersection
+        monkeypatch.setattr(
+            module, "split_intersection",
+            lambda text: seen.append(text) or real(text),
+        )
+        plugin._intersection_query = AsyncMock(return_value=[])
+        long_entry = "A" + " " * plugin.ENTRY_MAX_CHARS + "& B"
+        result = await plugin.execute_tool(
+            "find_intersection",
+            {"intersections": ["Huffman Rd & Old Seward Hwy", long_entry]},
+        )
+        assert result.success, result.error_message
+        rows = result.structured_content["rows"]
+        assert [r["status"] for r in rows] == ["not_found", "unreadable"]
+        assert str(plugin.ENTRY_MAX_CHARS) in rows[1]["note"]
+        assert len(rows[1]["input"]) < 50
+        assert seen == ["Huffman Rd & Old Seward Hwy"]
+
+    @pytest.mark.asyncio
+    async def test_a_long_address_is_unreadable_and_the_rest_answered(
+        self, plugin
+    ):
+        serve(plugin, [row(632, "6TH", direction="W")])
+        long_entry = "700 " + "x" * plugin.ENTRY_MAX_CHARS + " Ave"
+        result = await plugin.execute_tool(
+            "find_address", {"addresses": ["632 W 6th Ave", long_entry]}
+        )
+        assert result.success, result.error_message
+        rows = result.structured_content["rows"]
+        assert [r["status"] for r in rows] == ["matched", "unreadable"]
+        assert str(plugin.ENTRY_MAX_CHARS) in rows[1]["note"]
+        assert len(rows[1]["input"]) < 50
+
+    def test_the_schemas_state_the_limit(self, plugin):
+        tools = {t.name: t for t in plugin.get_tools()}
+        for name, key in (
+            ("find_address", "addresses"),
+            ("find_intersection", "intersections"),
+        ):
+            items = tools[name].input_schema["properties"][key]["items"]
+            assert items["maxLength"] == AnchorageGISPlugin.ENTRY_MAX_CHARS

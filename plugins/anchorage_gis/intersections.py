@@ -20,8 +20,10 @@ from .addresses import Reading, loose, parse_address
 
 STREET_FIELDS = ("Street1", "Street2", "Street3", "Street4")
 
-# "A & B", "A and B", "A / B", "A @ B", "A at B".
-_SEPARATOR_RE = re.compile(r"\s*(?:&|/|@|\+|\band\b|\bat\b)\s*", re.I)
+# "A & B", "A and B", "A / B", "A @ B", "A at B". No \s* around it:
+# the parts are stripped anyway, and a leading \s* made a long run of
+# spaces cost its length squared (10,000 spaces: 1.3 s).
+_SEPARATOR_RE = re.compile(r"&|/|@|\+|\band\b|\bat\b", re.I)
 
 # Points of one intersection (a divided road, its ramps) lie within
 # this many metres of each other; farther apart is another crossing.

@@ -583,7 +583,7 @@ class TestWhereLength:
             return await inner(layer_url, WhereValidator.validate(where))
 
         plugin._address_rows = checked
-        long_one = "700 " + " ".join(["Verylongstreetname"] * 60) + " Ave"
+        long_one = "700 " + " ".join(["Verylongstreetname"] * 9) + " Ave"
         result = await plugin.execute_tool(
             "find_address", {"addresses": ["632 W 6th Ave", long_one]}
         )
