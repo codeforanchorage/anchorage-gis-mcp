@@ -44,7 +44,11 @@ from plugins.anchorage_gis.config_schema import AnchorageGISPluginConfig
 from plugins.anchorage_gis.intersections import (
     CLUSTER_M as CLUSTER_NOTE_M,
     STREET_FIELDS,
+    close_labels,
+    in_labels_clause,
     label_clause,
+    labels_for,
+    loose_label_clause,
     match_intersections,
     nearest_intersections,
     search_names,
@@ -70,7 +74,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.11.5"
+    plugin_version = "1.12.0"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -270,6 +274,12 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         "plats": ("subdivisions",),
         "centerline": ("streets",),
         "centerlines": ("streets",),
+        # Asked three times in a week (log review 2026-12-29): no item
+        # has both words, the layer is Buildings_Hosted.
+        "building footprints": ("buildings",),
+        "building footprint": ("buildings",),
+        "footprints": ("buildings",),
+        "footprint": ("buildings",),
     }
 
     # Subjects asked for more than once that this portal does not
@@ -284,11 +294,24 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         "lanes, street class, maintenance agency) and the street "
         "intersection points (find_intersection)."
     )
+    _NO_BEATS = (
+        "The Municipality publishes no police beat or patrol area "
+        "layer on this portal (none as of 2026-12-29). Do not answer "
+        "from a layer that only shares a word with the topic: say "
+        "that police beats are not available here. Nearest data: "
+        "Police_Facilities_Hosted (station locations) and community "
+        "council boundaries (find_address gives the council of an "
+        "address)."
+    )
     TOPICS_NOT_PUBLISHED = {
         "signal": _NO_SIGNALS,
         "traffic light": _NO_SIGNALS,
         "stoplight": _NO_SIGNALS,
         "stop light": _NO_SIGNALS,
+        # Asked 2026-11, 2026-12-24 and 2026-12-30; a scan of every
+        # public service (2026-12-07) found no such layer.
+        "beat": _NO_BEATS,
+        "patrol area": _NO_BEATS,
     }
 
     # ── Parcel tools ─────────────────────────────────────────────────────
@@ -1391,6 +1414,48 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         attrs = feat.get("attributes") or {}
         addr = attrs.get("Parcel_Address") or "address unknown"
         canonical_id = attrs.get("Parcel_ID") or parcel_id
+
+        # About 1,070 rows of the layer are outlines with no assessment
+        # data: Parcel_ID is '', and address, land use, lot size and
+        # zoning are all missing. The number is on the map (and on the
+        # address points) but not on the assessor's roll. Such a row
+        # used to fall into the branch below and be described as a
+        # condo unit (075-071-37-000, log review 2026-12-29).
+        if not str(attrs.get("Parcel_ID") or "").strip():
+            return "\n".join([
+                f"## Lot coverage: `{parcel_id}` has no assessment record",
+                "",
+                "_The parcel layer has an outline filed under this "
+                "number but no assessment data for it: no address, land "
+                "use, lot size or zoning. It is not a condominium unit; "
+                "the number is on the map but not on the assessor's "
+                "roll (a new or retired number, a tract or a right of "
+                "way). Lot coverage cannot be worked out for it._",
+                "",
+                f"_To see what the assessor has at the place, call "
+                f"`spatial_query_point(item_id='{parcel_item_id}', "
+                f"lon=..., lat=..., distance=30, units='meters')` with "
+                f"the point of an address there (find_address gives "
+                f"it)._",
+            ]), {
+                "query": {"parcel_id": parcel_id},
+                "result": None,
+                "caveats": [
+                    {
+                        "code": "no_assessment_record",
+                        "message": (
+                            f"The parcel layer has an outline for "
+                            f"{parcel_id} but no assessment data (no "
+                            f"address, land use, lot size or zoning), "
+                            f"so lot coverage cannot be worked out. It "
+                            f"is not a condominium unit. Query the "
+                            f"layer by point (spatial_query_point with "
+                            f"a distance) to see the records at the "
+                            f"place."
+                        ),
+                    }
+                ],
+            }
 
         try:
             lot_sqft = float(attrs.get("Lot_Size") or 0)
@@ -2586,6 +2651,8 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     # ── Street intersections ─────────────────────────────────────────
 
     INTERSECTION_MAX = 25
+    # A second look names at most this many stored labels per street.
+    INTERSECTION_LABELS_MAX = 40
     # find_address cross_streets: how far from an address to look, and
     # how many addresses share one request (one multipoint query).
     CROSS_STREETS_WITHIN_M = 250.0
@@ -2611,6 +2678,120 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             },
         )
         return data.get("features") or []
+
+    async def _intersection_second_look(
+        self,
+        layer_url: str,
+        first: List[Any],
+        second: List[Any],
+        names: Tuple[str, str],
+    ) -> Tuple[List[Dict[str, Any]], bool, str]:
+        """For two streets no intersection point has both of: look
+        each name up on its own, so the answer can say WHICH name is
+        not on file, and find the pair again by the labels as stored
+        when a name was only written differently ("DeArmoun" for "De
+        Armoun Rd"). Returns (places, partial, note).
+
+        Sessions that got the old "they may not meet, or one name may
+        be spelled differently" made up to five more calls to tell the
+        two apart (log review 2026-12-29)."""
+
+        async def labels(readings: List[Any]) -> List[Dict[str, Any]]:
+            self._check_budget()
+            return await self._intersection_query(
+                layer_url,
+                {
+                    "where": WhereValidator.validate(
+                        loose_label_clause(search_names(readings)[0])
+                    ),
+                    "outFields": ",".join(STREET_FIELDS),
+                    "returnGeometry": "false",
+                    "returnDistinctValues": "true",
+                },
+            )
+
+        found_a, found_b = await asyncio.gather(
+            labels(first), labels(second)
+        )
+        on_file = [labels_for(first, found_a), labels_for(second, found_b)]
+        if all(on_file):
+            where = (
+                in_labels_clause(on_file[0][: self.INTERSECTION_LABELS_MAX])
+                + " AND "
+                + in_labels_clause(on_file[1][: self.INTERSECTION_LABELS_MAX])
+            )
+            self._check_budget()
+            features = await self._intersection_query(
+                layer_url, {"where": WhereValidator.validate(where)}
+            )
+            places, partial = match_intersections(first, second, features)
+            if places:
+                return places, partial, ""
+            shown = [
+                ", ".join(labs[:3]) + (" ..." if len(labs) > 3 else "")
+                for labs in on_file
+            ]
+            return [], False, (
+                f"Both streets are on file ({names[0]}: {shown[0]}; "
+                f"{names[1]}: {shown[1]}) but no intersection point has "
+                f"both, so they do not meet on this layer. To place one, use "
+                f"find_address with an address on it, or find_intersection "
+                f"with another cross street."
+            )
+        parts: List[str] = []
+        for name, readings, labs in zip(names, (first, second), on_file):
+            if labs:
+                continue
+            # Names that start the same way, to offer the near ones.
+            head = re.sub(
+                r"[^A-Z0-9]", "", search_names(readings)[0].upper()
+            )[:3]
+            near: List[str] = []
+            if len(head) == 3:
+                try:
+                    self._check_budget()
+                    near = close_labels(
+                        search_names(readings)[0],
+                        await self._intersection_query(
+                            layer_url,
+                            {
+                                "where": WhereValidator.validate(
+                                    label_clause(head)
+                                ),
+                                "outFields": ",".join(STREET_FIELDS),
+                                "returnGeometry": "false",
+                                "returnDistinctValues": "true",
+                            },
+                        ),
+                    )
+                except UpstreamTimeoutError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.info(
+                        "find_intersection near-name look failed: %s",
+                        type(exc).__name__,
+                    )
+            parts.append(
+                f"No intersection point is on a street named {name}"
+                + (
+                    f" (names like it: {', '.join(near)})."
+                    if near
+                    else "."
+                )
+            )
+        known = [
+            f"{name} is on file ({', '.join(labs[:3])})"
+            for name, labs in zip(names, on_file)
+            if labs
+        ]
+        if known:
+            parts.append(known[0] + ".")
+        parts.append(
+            "Correct the name and repeat; get_distinct_values on Street1 "
+            f"of this layer (`{self.plugin_config.intersections_item_id}`, "
+            "like='<part of the name>') lists the names as stored."
+        )
+        return [], False, " ".join(parts)
 
     async def _add_cross_streets(
         self, records: List[Dict[str, Any]]
@@ -2747,6 +2928,33 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         for r in results:
             if isinstance(r, UpstreamTimeoutError):
                 raise r
+        # Pairs that found nothing get a second look, together.
+        again: List[int] = []
+        k = 0
+        for i, pair in enumerate(pairs):
+            if not pair:
+                continue
+            got = results[k]
+            k += 1
+            if isinstance(got, BaseException):
+                continue
+            if not match_intersections(pair[0], pair[1], got)[0]:
+                again.append(i)
+
+        async def look(i: int) -> Any:
+            async with sem:
+                return await self._intersection_second_look(
+                    layer_url, pairs[i][0], pairs[i][1], pairs[i][2]
+                )
+
+        looked = await asyncio.gather(
+            *(look(i) for i in again), return_exceptions=True
+        )
+        for r in looked:
+            if isinstance(r, UpstreamTimeoutError):
+                raise r
+        second: Dict[int, Any] = dict(zip(again, looked))
+
         found = iter(results)
         failed = 0
 
@@ -2786,14 +2994,19 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 continue
             places, partial = match_intersections(a, b, features)
             if not places:
+                why = second.get(i)
+                if isinstance(why, BaseException) or why is None:
+                    why = ([], False, (
+                        f"No intersection point has both {names[0]} and "
+                        f"{names[1]}. They may not meet, or one name may "
+                        f"be spelled differently: check it with "
+                        f"get_distinct_values on Street1 of this layer "
+                        f"(`{item_id}`, like='<part of the name>')."
+                    ))
+                places, partial, reason = why
+            if not places:
                 row["status"] = "not_found"
-                notes.append(
-                    f"No intersection point has both {names[0]} and "
-                    f"{names[1]}. They may not meet, or one name may be "
-                    f"spelled differently: check it with "
-                    f"get_distinct_values on Street1 of this layer "
-                    f"(`{item_id}`, like='<part of the name>')."
-                )
+                notes.append(reason)
             else:
                 row["status"] = "matched" if len(places) == 1 else "multiple"
                 if len(places) == 1:

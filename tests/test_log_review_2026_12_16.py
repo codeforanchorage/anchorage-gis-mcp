@@ -416,8 +416,10 @@ class TestFindIntersectionTool:
         }
         text = result.content[0]["text"]
         assert "Intersection lookup: 1 of 4 matched" in text
-        # Three lookups for the three readable pairs, nothing for "Tudor".
-        assert plugin._request_json_with_retry.await_count == 3
+        # Three lookups for the three readable pairs, nothing for
+        # "Tudor"; the pair not found gets a second look (since
+        # 2026-12-29): each name on its own, then names like each.
+        assert plugin._request_json_with_retry.await_count == 3 + 2 + 2
 
     @pytest.mark.asyncio
     async def test_one_refused_query_does_not_fail_the_others(self, plugin):

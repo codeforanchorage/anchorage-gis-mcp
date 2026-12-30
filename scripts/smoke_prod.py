@@ -399,6 +399,27 @@ try:
           json.dumps(rows[0])[:120])
 except Exception as e:
     check("find_intersection: Huffman & Old Seward matched", False, repr(e))
+# 19a3. A name written as one word, a local name, and a pair that does
+# not meet (log review 2026-12-29)
+try:
+    r = call_tool("find_intersection", {"intersections": [
+        "DeArmoun Rd & Old Seward Hwy",
+        "Tudor & New Seward Hwy",
+        "Tudor & Glenn Hwy",
+    ]})
+    sc = r.get("result", {}).get("structuredContent") or {}
+    rows = sc.get("rows") or [{}, {}, {}]
+    ok = (
+        rows[0].get("status") == "matched"
+        and rows[1].get("status") == "matched"
+        and rows[2].get("status") == "not_found"
+        and "Both streets are on file" in (rows[2].get("note") or "")
+    )
+    check("find_intersection: DeArmoun, New Seward, a pair that never meets",
+          ok, json.dumps([x.get("status") for x in rows]))
+except Exception as e:
+    check("find_intersection: DeArmoun, New Seward, a pair that never meets",
+          False, repr(e))
 try:
     r = call_tool("find_address", {
         "addresses": ["632 W 6th Ave"], "cross_streets": True,

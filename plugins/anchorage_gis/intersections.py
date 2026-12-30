@@ -12,8 +12,10 @@ clauses, and found the cross streets of some thirty addresses with one
 spatial_query_point call each.
 """
 
+import difflib
 import math
 import re
+from dataclasses import replace
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .addresses import Reading, loose, parse_address
@@ -40,10 +42,28 @@ def split_intersection(text: Any) -> Optional[Tuple[str, str]]:
     return parts[0], parts[1]
 
 
+# Names people use that the layer files under another ("New Seward
+# Hwy" is "Seward Hwy" on every intersection point).
+STREET_ALIASES = {"NEW SEWARD": "SEWARD"}
+
+# loose_label_clause: a word this long or longer is also tried with a
+# space after each of its first SPLIT_MAX letters.
+SPLIT_MIN_WORD = 5
+SPLIT_MAX = 4
+
+
 def street_readings(name: str) -> List[Reading]:
     """Every way to read a street name (direction, name, type), the
-    same way find_address reads the street part of an address."""
-    return parse_address("1 " + name).readings
+    same way find_address reads the street part of an address, plus
+    the name the layer uses when the one written is in STREET_ALIASES."""
+    readings = list(parse_address("1 " + name).readings)
+    for r in list(readings):
+        alias = STREET_ALIASES.get(r.name)
+        if alias:
+            other = replace(r, name=alias)
+            if other not in readings:
+                readings.append(other)
+    return readings
 
 
 def search_names(readings: Iterable[Reading]) -> List[str]:
@@ -67,6 +87,70 @@ def label_clause(name: str) -> str:
     return "(" + " OR ".join(
         f"UPPER({f}) LIKE '%{pattern}%'" for f in STREET_FIELDS
     ) + ")"
+
+
+def loose_label_clause(name: str) -> str:
+    """label_clause, also matching a label that has a space or an
+    apostrophe inside a word written as one: "DEARMOUN" finds "De
+    Armoun Rd", "MCPHEE" "Mc Phee Ave", "OMALLEY" "O'Malley Rd",
+    "LAKEOTIS" "Lake Otis Pkwy" (log review 2026-12-29). The layer
+    cannot strip spaces itself, so each long word is tried split after
+    its first one to SPLIT_MAX letters. It matches more than is meant;
+    the labels it returns are judged by label_match."""
+    words = re.findall(r"[A-Z0-9]+", name.upper())
+    patterns = ["%".join(words)]
+    for i, w in enumerate(words):
+        if len(w) < SPLIT_MIN_WORD or not w.isalpha():
+            continue
+        for k in range(1, min(SPLIT_MAX, len(w) - 2) + 1):
+            split = words[:i] + [w[:k] + "%" + w[k:]] + words[i + 1 :]
+            patterns.append("%".join(split))
+    return "(" + " OR ".join(
+        f"UPPER({f}) LIKE '%{p}%'" for p in patterns for f in STREET_FIELDS
+    ) + ")"
+
+
+def labels_for(
+    asked: List[Reading], features: List[Dict[str, Any]]
+) -> List[str]:
+    """The stored labels among ``features`` that are the street asked
+    for; when none is, those whose name holds it. Sorted."""
+    fits: Dict[str, int] = {}
+    for f in features:
+        for lab in _labels(f.get("attributes") or {}):
+            if lab not in fits:
+                fits[lab] = label_match(asked, lab)
+    for level in (2, 1):
+        hit = sorted(lab for lab, fit in fits.items() if fit == level)
+        if hit:
+            return hit
+    return []
+
+
+def in_labels_clause(labels: Iterable[str]) -> str:
+    """A WHERE clause: one of the four street fields is one of these
+    stored labels, exactly."""
+    quoted = ",".join("'" + lab.replace("'", "''") + "'" for lab in labels)
+    return "(" + " OR ".join(
+        f"{f} IN ({quoted})" for f in STREET_FIELDS
+    ) + ")"
+
+
+def close_labels(
+    name: str, features: List[Dict[str, Any]], limit: int = 4
+) -> List[str]:
+    """Stored labels spelled nearly like ``name`` ("Bentzen" ->
+    "Benson"), nearest first, for a name no label matches."""
+    target = loose(name)
+    by_loose: Dict[str, str] = {}
+    for f in features:
+        for lab in _labels(f.get("attributes") or {}):
+            for r in street_readings(lab)[:1]:
+                by_loose.setdefault(loose(r.name), lab)
+    near = difflib.get_close_matches(
+        target, list(by_loose), n=limit, cutoff=0.7
+    )
+    return [by_loose[n] for n in near]
 
 
 def _compatible(asked: Reading, stored: Reading) -> bool:
