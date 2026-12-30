@@ -420,6 +420,21 @@ try:
 except Exception as e:
     check("find_intersection: DeArmoun, New Seward, a pair that never meets",
           False, repr(e))
+# 19a4. A direction is not offered as the street named for that letter
+# (log review 2026-12-29: "1300 E ST" for 1300 E 15th Ave)
+try:
+    r = call_tool("find_address", {"addresses": ["1300 E 15th Ave"]})
+    sc = r.get("result", {}).get("structuredContent") or {}
+    first = (sc.get("rows") or [{}])[0]
+    ok = (
+        first.get("status") in ("matched", "not_found")
+        and "1300 E ST" not in (first.get("candidates") or [])
+    )
+    check("find_address: 1300 E 15th Ave is not offered 1300 E ST", ok,
+          json.dumps(first)[:160])
+except Exception as e:
+    check("find_address: 1300 E 15th Ave is not offered 1300 E ST",
+          False, repr(e))
 try:
     r = call_tool("find_address", {
         "addresses": ["632 W 6th Ave"], "cross_streets": True,

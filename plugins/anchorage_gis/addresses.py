@@ -448,7 +448,19 @@ def close_streets(
     # misspelt street type. Offered as a candidate, never matched: the
     # same rule would turn "200 EAGLE GLACIER" into 200 EAGLE ST.
     wanted = list(parsed.names)
-    wanted += [n.rsplit(" ", 1)[0] for n in parsed.names if " " in n]
+    for n in parsed.names:
+        if " " not in n:
+            continue
+        rest, dropped = n.rsplit(" ", 1)
+        # "1300 E 15TH" less its last word is "E", and E ST is a street:
+        # the direction the caller wrote, offered as the street. A bare
+        # letter is kept only when the word dropped reads as a street
+        # type ("1300 E STRET" is 1300 E ST).
+        if rest in DIRECTIONS and not difflib.get_close_matches(
+            dropped, list(STREET_TYPES), n=1, cutoff=0.7
+        ):
+            continue
+        wanted.append(rest)
     asked_ordinals = {
         loose(n) for n in parsed.names if _ORDINAL_RE.match(loose(n))
     }

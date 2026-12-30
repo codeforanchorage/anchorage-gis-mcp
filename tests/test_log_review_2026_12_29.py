@@ -12,6 +12,8 @@
   Hightower Rd) as a condominium unit.
 * "building footprints" (asked three times) and "police beats" (asked
   again) had no synonym and no not-published note.
+* find_address offered "1300 E ST" for "1300 E 15th Ave": the direction
+  read as the street named E.
 """
 
 import fnmatch
@@ -20,6 +22,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from plugins.anchorage_gis.addresses import (
+    close_streets,
+    match_rows,
+    parse_address,
+)
 from plugins.anchorage_gis.intersections import (
     close_labels,
     in_labels_clause,
@@ -32,6 +39,7 @@ from tests.test_log_review_2026_12_16 import (  # noqa: F401  (fixture)
     _valid,
     plugin,
 )
+from tests.test_find_address import row as _address_row
 from tests.test_structured_output import FP_SCHEMA, _fp_parcel, _fp_run
 from tests.test_structured_output import _validate as _validate_fp
 
@@ -275,3 +283,35 @@ class TestTopics:
 
     def test_other_police_topics_get_no_note(self, plugin):  # noqa: F811
         assert plugin._not_published_caveat("police stations") is None
+
+
+# ── find_address: a direction is not a street name ────────────────────
+# "1300 E 15th Ave" has no address point, and the look for similar
+# street names offered "1300 E ST": the name less its last word was the
+# direction, and E St is a street.
+
+
+class TestDirectionIsNotAStreet:
+    E_ST = [_address_row(1300, "E", "ST")]
+
+    @pytest.mark.parametrize(
+        "written",
+        ["1300 E 15th Ave", "1300 E 15th", "1300 E Tudor", "1300 East 15th"],
+    )
+    def test_the_letter_street_is_not_offered(self, written):
+        assert close_streets(parse_address(written), self.E_ST) == []
+
+    @pytest.mark.parametrize("written", ["1300 E Stret", "1300 E Avnue"])
+    def test_a_misspelt_type_after_the_letter_still_is(self, written):
+        assert close_streets(parse_address(written), self.E_ST) == [
+            "1300 E ST"
+        ]
+
+    def test_a_misspelt_type_after_a_name_still_is(self):
+        rows = [_address_row(632, "6TH", "AVE", direction="W")]
+        p = parse_address("632 W 6th Stret")
+        assert close_streets(p, rows) == ["632 W 6TH AVE"]
+
+    def test_the_letter_street_itself_still_matches(self):
+        m = match_rows(parse_address("1300 E St"), self.E_ST)
+        assert m.status == "matched"
