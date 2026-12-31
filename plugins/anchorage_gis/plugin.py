@@ -54,6 +54,7 @@ from plugins.anchorage_gis.intersections import (
     search_names,
     split_intersection,
     street_readings,
+    without_direction,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,7 +75,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
     """Plugin for accessing Municipality of Anchorage GIS data."""
 
     plugin_name = "anchorage_gis"
-    plugin_version = "1.12.1"
+    plugin_version = "1.12.2"
 
     CONFIG_CLASS = AnchorageGISPluginConfig
     DISPLAY_NAME = "Anchorage GIS"
@@ -280,6 +281,13 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
         "building footprint": ("buildings",),
         "footprints": ("buildings",),
         "footprint": ("buildings",),
+        # Asked 2026-12-30: the layers are titled and tagged "HLB"
+        # only (RealEstate_HLB_Parcels_Hosted, HLB_Regions), so the
+        # name in full found park and land-use layers instead.
+        "heritage land bank": ("HLB",),
+        "heritage land bank parcels": ("HLB",),
+        "land bank": ("HLB",),
+        "land bank parcels": ("HLB",),
     }
 
     # Subjects asked for more than once that this portal does not
@@ -2727,6 +2735,41 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
             places, partial = match_intersections(first, second, features)
             if places:
                 return places, partial, ""
+            # A direction the street does not have where the two meet
+            # ("W Dimond Blvd & Old Seward Hwy": it is E Dimond Blvd
+            # there, log review 2026-12-30). Look again with the
+            # directions left out, and say which street was found.
+            bare = [without_direction(first), without_direction(second)]
+            if bare != [first, second]:
+                any_way = [
+                    labels_for(bare[0], found_a),
+                    labels_for(bare[1], found_b),
+                ]
+                if any_way != on_file and all(any_way):
+                    where = (
+                        in_labels_clause(
+                            any_way[0][: self.INTERSECTION_LABELS_MAX]
+                        )
+                        + " AND "
+                        + in_labels_clause(
+                            any_way[1][: self.INTERSECTION_LABELS_MAX]
+                        )
+                    )
+                    self._check_budget()
+                    features = await self._intersection_query(
+                        layer_url, {"where": WhereValidator.validate(where)}
+                    )
+                    places, partial = match_intersections(
+                        bare[0], bare[1], features
+                    )
+                    if places:
+                        return places, partial, (
+                            f"{names[0]} and {names[1]} do not meet as "
+                            f"written. Shown is where streets of those "
+                            f"names with another direction (E/W/N/S) "
+                            f"meet; see each place's streets and check "
+                            f"that this is the intersection meant."
+                        )
             shown = [
                 ", ".join(labs[:3]) + (" ..." if len(labs) > 3 else "")
                 for labs in on_file
@@ -2993,6 +3036,7 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 rows.append(row)
                 continue
             places, partial = match_intersections(a, b, features)
+            reason = ""
             if not places:
                 why = second.get(i)
                 if isinstance(why, BaseException) or why is None:
@@ -3008,6 +3052,8 @@ class AnchorageGISPlugin(ArcGISHubPlugin):
                 row["status"] = "not_found"
                 notes.append(reason)
             else:
+                if reason:
+                    notes.append(reason)
                 row["status"] = "matched" if len(places) == 1 else "multiple"
                 if len(places) == 1:
                     row["lon"] = places[0]["lon"]

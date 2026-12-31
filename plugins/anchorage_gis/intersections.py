@@ -66,6 +66,17 @@ def street_readings(name: str) -> List[Reading]:
     return readings
 
 
+def without_direction(readings: Iterable[Reading]) -> List[Reading]:
+    """The same readings with no direction, so that "W Dimond Blvd"
+    also fits "E Dimond Blvd". Unchanged when none has one."""
+    out: List[Reading] = []
+    for r in readings:
+        bare = replace(r, direction="") if r.direction else r
+        if bare not in out:
+            out.append(bare)
+    return out
+
+
 def search_names(readings: Iterable[Reading]) -> List[str]:
     """The bare names to search the labels for, shortest first
     ("OLD SEWARD" before "OLD SEWARD HWY")."""

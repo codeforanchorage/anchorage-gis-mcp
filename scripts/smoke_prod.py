@@ -420,6 +420,29 @@ try:
 except Exception as e:
     check("find_intersection: DeArmoun, New Seward, a pair that never meets",
           False, repr(e))
+# 19a3b. A wrong direction and the land bank by its full name (log
+# review 2026-12-30)
+try:
+    r = call_tool("find_intersection", {"intersections": [
+        "W Dimond Blvd & Old Seward Hwy",
+    ]})
+    sc = r.get("result", {}).get("structuredContent") or {}
+    first = (sc.get("rows") or [{}])[0]
+    streets = ((first.get("places") or [{}])[0]).get("streets") or []
+    r = call_tool("find_gis_content", {"topic": "heritage land bank"})
+    sc = r.get("result", {}).get("structuredContent") or {}
+    titles = [i.get("title") for i in sc.get("items") or []]
+    ok = (
+        first.get("status") == "matched"
+        and "E Dimond Blvd" in streets
+        and "another direction" in (first.get("note") or "")
+        and "RealEstate_HLB_Parcels_Hosted" in titles
+    )
+    check("W Dimond & Old Seward found on E Dimond; land bank finds HLB",
+          ok, json.dumps([first.get("status"), streets, titles[:3]])[:160])
+except Exception as e:
+    check("W Dimond & Old Seward found on E Dimond; land bank finds HLB",
+          False, repr(e))
 # 19a4. A direction is not offered as the street named for that letter
 # (log review 2026-12-29: "1300 E ST" for 1300 E 15th Ave)
 try:

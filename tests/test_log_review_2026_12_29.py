@@ -33,6 +33,7 @@ from plugins.anchorage_gis.intersections import (
     labels_for,
     loose_label_clause,
     street_readings,
+    without_direction,
 )
 from tests.test_log_review_2026_12_16 import (  # noqa: F401  (fixture)
     _point,
@@ -315,3 +316,80 @@ class TestDirectionIsNotAStreet:
     def test_the_letter_street_itself_still_matches(self):
         m = match_rows(parse_address("1300 E St"), self.E_ST)
         assert m.status == "matched"
+
+
+# ── Log review of 2026-12-30 ──────────────────────────────────────────
+# "W Dimond Blvd & Old Seward Hwy" was "both on file, do not meet": the
+# street is E Dimond Blvd where it crosses Old Seward. "heritage land
+# bank" found no layer: the layers are titled and tagged "HLB".
+
+DIMOND = POINTS + [
+    _point(-149.8640, 61.1447, "E Dimond Blvd", "Old Seward Hwy", oid=20),
+    _point(-149.9100, 61.1400, "W Dimond Blvd", "Arctic Blvd", oid=21),
+    _point(-149.8900, 61.2166, "W 6th Ave", "C St", oid=22),
+    _point(-149.7600, 61.2166, "E 6th Ave", "Muldoon Rd", oid=23),
+    _point(-149.7500, 61.2100, "Patterson St", "DeBarr Rd", oid=24),
+]
+
+
+class TestWrongDirection:
+    @pytest.mark.asyncio
+    async def test_the_other_direction_is_found_and_said(
+        self, plugin  # noqa: F811
+    ):
+        serve_points(plugin, DIMOND)
+        (row,) = await _find(plugin, "W Dimond Blvd & Old Seward Hwy")
+        assert row["status"] == "matched", row
+        assert row["places"][0]["streets"] == [
+            "E Dimond Blvd", "Old Seward Hwy",
+        ]
+        assert "do not meet as written" in row["note"]
+        assert "another direction" in row["note"]
+
+    @pytest.mark.asyncio
+    async def test_the_right_direction_gets_no_note(
+        self, plugin  # noqa: F811
+    ):
+        wheres = serve_points(plugin, DIMOND)
+        (row,) = await _find(plugin, "E Dimond Blvd & Old Seward Hwy")
+        assert row["status"] == "matched"
+        assert "note" not in row
+        assert len(wheres) == 1
+
+    @pytest.mark.asyncio
+    async def test_streets_that_meet_under_no_direction_stay_not_found(
+        self, plugin  # noqa: F811
+    ):
+        serve_points(plugin, DIMOND)
+        (row,) = await _find(plugin, "E 6th Ave & Patterson St")
+        assert row["status"] == "not_found"
+        assert "Both streets are on file" in row["note"]
+
+    @pytest.mark.asyncio
+    async def test_no_direction_written_means_no_extra_query(
+        self, plugin  # noqa: F811
+    ):
+        wheres = serve_points(plugin, DIMOND)
+        (row,) = await _find(plugin, "Tudor & Glenn Hwy")
+        assert row["status"] == "not_found"
+        # the pair, the two names, the pair by stored labels
+        assert len(wheres) == 4
+
+    def test_without_direction(self):
+        asked = street_readings("W Dimond Blvd")
+        bare = without_direction(asked)
+        assert all(not r.direction for r in bare)
+        assert labels_for(bare, DIMOND) == [
+            "E Dimond Blvd", "W Dimond Blvd",
+        ]
+        plain = street_readings("Glenn Hwy")
+        assert without_direction(plain) == plain
+
+
+class TestHeritageLandBank:
+    @pytest.mark.parametrize(
+        "topic",
+        ["heritage land bank", "Heritage Land Bank", "land bank parcels"],
+    )
+    def test_the_land_bank_is_hlb(self, plugin, topic):  # noqa: F811
+        assert "HLB" in plugin._topic_alternatives(topic)
