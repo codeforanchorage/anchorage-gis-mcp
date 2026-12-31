@@ -432,8 +432,12 @@ try:
     r = call_tool("find_gis_content", {"topic": "heritage land bank"})
     sc = r.get("result", {}).get("structuredContent") or {}
     titles = [i.get("title") for i in sc.get("items") or []]
+    r = call_tool("search_spatial_layers", {"query": "police beat"})
+    sc = r.get("result", {}).get("structuredContent") or {}
+    codes = [c.get("code") for c in sc.get("caveats") or []]
     ok = (
-        first.get("status") == "matched"
+        "not_published" in codes
+        and first.get("status") == "matched"
         and "E Dimond Blvd" in streets
         and "another direction" in (first.get("note") or "")
         and "RealEstate_HLB_Parcels_Hosted" in titles
